@@ -268,6 +268,47 @@ static void load(struct jk_table *t) {
     pthread_mutex_unlock(&load_lk);
 }
 static void boot_first(void) { boot(); }
+
+/* Function pointers handed out by name (cuGetProcAddress*, cudaGetDriverEntryPoint*; PyTorch calls most of the
+   driver this way) are Linux addresses, which the Mac can't run: each becomes a stub of the dynamic table below
+   instead, one of a fixed pool in fwd.S. Functions that take a Mac function for NVIDIA's code to call back (log
+   callbacks, host functions on streams, ...) can't work yet: they answer 801, "not supported" in both APIs,
+   instead of failing later inside lxrun. A function's kind sits in the two low bits of its address in fns (arm64
+   code is 4-byte aligned): 1 hands out pointers, 2 takes a callback. */
+enum { K_PLAIN, K_GETPROC, K_CALLBACK };
+static int kind_of(const char *n) {
+    static const char *const getproc[] = { "cuGetProcAddress", "cudaGetDriverEntryPoint" };
+    static const char *const callback[] = { "cuLogsRegisterCallback", "cuStreamAddCallback", "cudaStreamAddCallback",
+        "cuLaunchHostFunc", "cudaLaunchHostFunc", "cuUserObjectCreate", "cudaUserObjectCreate", "cuGraphAddHostNode",
+        "cudaGraphAddHostNode", "cuGraphHostNodeSetParams", "cudaGraphHostNodeSetParams", "cuGraphExecHostNodeSetParams",
+        "cudaGraphExecHostNodeSetParams", "cuMemAllocFromPoolAsync_callback" };
+    if (n[0] != 'c' || n[1] != 'u') return K_PLAIN;
+    for (unsigned i = 0; i < sizeof getproc / sizeof *getproc; i++) if (!strncmp(n, getproc[i], strlen(getproc[i]))) return K_GETPROC;
+    for (unsigned i = 0; i < sizeof callback / sizeof *callback; i++) if (!strncmp(n, callback[i], strlen(callback[i]))) return K_CALLBACK;
+    return K_PLAIN;
+}
+#define JK_DYN 4096   /* the stubs in fwd.S */
+static const char *dyn_names[JK_DYN + 1];
+static uint64_t dyn_fns[JK_DYN + 1];
+__attribute__((visibility("hidden"))) struct jk_table jk_dyn_table = { dyn_names, JK_DYN, "", dyn_fns, -2, 1 };
+extern const char jk_dyn_stubs[];   /* fwd.S: 8 bytes each */
+static pthread_mutex_t dyn_lk = PTHREAD_MUTEX_INITIALIZER;
+static int dyn_n;
+static uint64_t dyn_stub(uint64_t lx, const char *sym) {
+    uint64_t r = 0;
+    pthread_mutex_lock(&dyn_lk);
+    for (int i = 0; i < dyn_n && !r; i++) if ((dyn_fns[i] & ~3ull) == lx) r = (uint64_t)(jk_dyn_stubs + 8 * i);
+    if (!r && dyn_n < JK_DYN) {
+        int i = dyn_n;
+        dyn_names[i] = strdup(sym ? sym : "?");
+        __atomic_store_n(&dyn_fns[i], lx | (uint64_t)kind_of(dyn_names[i]), __ATOMIC_RELEASE);
+        dyn_n = i + 1; r = (uint64_t)(jk_dyn_stubs + 8 * i);
+    }
+    pthread_mutex_unlock(&dyn_lk);
+    if (!r) fprintf(stderr, "Jacket: more than %d function pointers handed out; %s can't be called\n", JK_DYN, sym);
+    return r;
+}
+
 __attribute__((visibility("default"))) void jk_fwd_call(struct lxcall *c, int idx, struct jk_table *t) {
     if (!first_libs) __atomic_store_n(&first_libs, t->libs, __ATOMIC_RELEASE);
     pthread_once(&once, boot_first);
@@ -278,13 +319,22 @@ __attribute__((visibility("default"))) void jk_fwd_call(struct lxcall *c, int id
     if (!fn) {
         fn = call0(lb->r.dlsym, 0 /* RTLD_DEFAULT */, (uint64_t)lx_names[idx]);
         if (!fn) { fprintf(stderr, "Jacket: %s is not in the loaded libraries\n", lx_names[idx]); c->x[0] = 999; return; }
+        fn |= (uint64_t)kind_of(lx_names[idx]);
         __atomic_store_n(&t->fns[idx], fn, __ATOMIC_RELEASE);
     }
+    int kind = (int)(fn & 3); fn &= ~3ull;
+    if (kind == K_CALLBACK) { c->x[0] = 801; return; }
+    uint64_t sym = c->x[0], out = c->x[1];   /* K_GETPROC: (name, void **out, ...) */
     if (!mine) mine = (struct lxslot *)call0(lb->r.new_worker, 0, 0);
     if (idx == t->reg) pick_image(c);
     c->fn = fn;
     static int trace = -1; if (trace < 0) trace = getenv("JACKET_TRACE") != NULL;
     if (trace) fprintf(stderr, "Jacket: %s(%llx, %llx, %llx)\n", lx_names[idx], (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2]);
     run(mine, c);
+    if (kind == K_GETPROC && c->x[0] == 0 && out && *(uint64_t *)out) {
+        uint64_t m = dyn_stub(*(uint64_t *)out, (const char *)sym);
+        *(uint64_t *)out = m;
+        if (!m) c->x[0] = 500;   /* not found, in both APIs */
+    }
     if (trace) fprintf(stderr, "Jacket: %s = %lld\n", lx_names[idx], (long long)c->x[0]);
 }

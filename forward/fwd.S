@@ -42,3 +42,19 @@ _jk_fwd_common:
     mov sp, x29
     ldp x29, x30, [sp], #16
     ret
+
+// The dynamic table's stubs (fwd.c, jk_dyn_table): function pointers handed out by name at run time. 8 bytes each.
+    .globl _jk_dyn_stubs
+    .private_extern _jk_dyn_stubs
+    .p2align 3
+_jk_dyn_stubs:
+    .set jk_i, 0
+    .rept 4096
+    mov w9, #jk_i
+    b Ljk_dyn_common
+    .set jk_i, jk_i + 1
+    .endr
+Ljk_dyn_common:
+    adrp x10, _jk_dyn_table@PAGE
+    add x10, x10, _jk_dyn_table@PAGEOFF
+    b _jk_fwd_common

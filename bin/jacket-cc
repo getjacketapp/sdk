@@ -176,7 +176,7 @@ def parse(argv):
         elif (v := val(a, ["-Xcompiler", "--compiler-options"])) is not None: o["xcompiler"] += split_x(v)
         elif (v := val(a, ["-Xlinker", "--linker-options"])) is not None:
             for p in split_x(v): o["link"] += ["-Xlinker", p]
-        elif (v := val(a, ["-Xptxas", "--ptxas-options", "-Xnvlink", "--nvlink-options", "-Xfatbinary",
+        elif (v := val(a, ["-Xcudafe", "--cudafe-options", "-Xptxas", "--ptxas-options", "-Xnvlink", "--nvlink-options", "-Xfatbinary", "-Xfatbin",
                            "--fatbin-options", "-Xarchive", "--archive-options", "-ccbin", "--compiler-bindir",
                            "--keep-dir", "-keep-dir", "-t", "--threads", "-compress-mode", "--compress-mode",
                            "-diag-suppress", "--diag-suppress", "--diag_suppress", "-split-compile",
@@ -256,10 +256,16 @@ def run(cmd, o, **kw):
 
 def base_flags(o, cp, src):
     tk = [f"--cuda-path={cp}", f"-I{cp}/include/cccl"] if cp else []   # no toolkit: the program declares what it uses
-    f = ["-fno-caret-diagnostics", "-Wno-unknown-cuda-version", "-x", "cuda"] + tk + [f"-I{SHIMS}", "-Xclang", "-target-sdk-version=12.8"]
-    if os.path.basename(src).startswith("CMakeCUDACompilerId"):   # CMake's compiler check: answer as nvcc
+    f = ["-fno-caret-diagnostics", "-Wno-unknown-cuda-version", "-x", "cuda"] + tk + ["-idirafter", f"{SHIMS}/fallback", "-Xclang", "-target-sdk-version=12.8",
+         "-Wno-invalid-specialization"]   # fallback: only where the toolkit has none; libc++ forbids specializing
+                                          # std:: traits that libstdc++ (nvcc's Linux default) allows, e.g. CUTLASS's
+    f += ["-Wno-c++11-narrowing-const-reference"]   # narrowing in braces: an error in clang, a warning in nvcc
+    if cp:   # the toolkit version, as nvcc defines it (CUTLASS's own clang build passes the same); not __NVCC__,
+             # which CCCL takes to mean nvcc's front end
         maj, mi, b = cuda_version(cp).split(".")[:3]
-        f += ["-D__NVCC__", f"-D__CUDACC_VER_MAJOR__={maj}", f"-D__CUDACC_VER_MINOR__={mi}", f"-D__CUDACC_VER_BUILD__={b}"]
+        f += [f"-D__CUDACC_VER_MAJOR__={maj}", f"-D__CUDACC_VER_MINOR__={mi}", f"-D__CUDACC_VER_BUILD__={b}"]
+    if os.path.basename(src).startswith("CMakeCUDACompilerId"):   # CMake's compiler check: answer as nvcc
+        f += ["-D__NVCC__"]
     return f + o["common"]
 
 
@@ -301,6 +307,9 @@ def compile_cu(o, cp, src, obj, tmp):
         ptx = f"{b}.sm_{n}.ptx"
         run([CXX] + flags + dev + o["dev"] + [f"--cuda-gpu-arch={clang_arch(n)}", "--cuda-device-only", "-include",
             f"{SHIMS}/dev_shim.h", "-S", src, "-o", ptx], o)
+        # one whole module (no -rdc): clang's template functions are `.weak`, which keeps ptxas from fitting them
+        # into a calling kernel's register limit ("calls function ... with regcount"); nothing can replace them
+        t = open(ptx).read(); open(ptx, "w").write(re.sub(r"^\.weak \.func", ".func", t, flags=re.M))
         if n in o["ptx"]: images.append((n, "ptx", ptx))
         if n in o["cubin"]:
             if ptx_cubin(o, cp, ptx, n, f"{b}.sm_{n}.cubin"): images.append((n, "cubin", f"{b}.sm_{n}.cubin"))
@@ -319,28 +328,55 @@ def compile_host(o, src, obj, lang):
 
 # --- linking ----------------------------------------------------------------------------------------------------
 
-def link(o, cp, v, objs, tmp):
-    out = o["out"] or "a.out"
+def forward(args, cp, v, out, tmp, cudart, o):
+    """a link's arguments with NVIDIA's libraries (-lcublas, the view's placeholders) taken out, and stubs for
+    the names its objects import from them, calling libjacket-forward.dylib, put in"""
     want, rest = [], []
-    for a in o["link"] + objs:
+    for a in args:
         lib = None
         if a.startswith("-l"): lib = a[2:]
-        elif os.path.realpath(a).startswith(os.path.realpath(v) + "/lib/"):
+        elif v and not a.startswith("-") and os.path.realpath(a).startswith(os.path.realpath(v) + "/lib/"):
             lib = re.sub(r"^lib|\.(dylib|a|so.*)$", "", os.path.basename(a))
         if lib in LIBS: want.append(lib)
         elif lib in NOLINK: pass
         else: rest.append(a)
-    if o["cudart"] != "none": want.append("cudart")
-    names = imports([a for a in objs if a.endswith((".o", ".a"))], want)
+    if cudart: want.append("cudart")
+    objs = [a for a in rest if a.endswith((".o", ".a")) and not a.startswith("-") and os.path.exists(a)]
+    names = imports(objs, want)
     if names:
         libs = ":".join(dict.fromkeys(soname(n, cp) for n in want if any(re.match(LIBS[n], x) for x in names)))
         pat = "^(" + "|".join(dict.fromkeys(LIBS[n] for n in want)) + ")"
         fo = f"{tmp}/{os.path.basename(out)}.{os.getpid()}-forward.o"
-        run(["bash", f"{FWD}/link.sh", fo, pat, libs] + [a for a in objs if a.endswith((".o", ".a"))], o,
-            stdout=subprocess.DEVNULL if not o["verbose"] else None)
+        run(["bash", f"{FWD}/link.sh", fo, pat, libs] + objs, o, stdout=subprocess.DEVNULL if not o["verbose"] else None)
         rest += [fo, f"-L{SDK}/lib", "-ljacket-forward", f"-Wl,-rpath,{SDK}/lib"]
+    return rest
+
+
+def link(o, cp, v, objs, tmp):
+    out = o["out"] or "a.out"
+    rest = forward(o["link"] + objs, cp, v, out, tmp, o["cudart"] != "none", o)
     cmd = [CXX] + (["-dynamiclib"] if o["shared"] else []) + o["host"] + o["xcompiler"] + o["unknown"] + rest + ["-o", out]
     run(cmd, o)
+
+
+def wrap(argv):
+    """jacket-cc LINKER ARGS...: as a linker launcher (CMake's CMAKE_<LANG>_LINKER_LAUNCHER): the link of plain
+    C/C++ code that calls NVIDIA's libraries; they're replaced as in nvcc's own link, then LINKER runs"""
+    cp = cuda_path(need=False); v = view(cp) if cp else None
+    args = []
+    for a in argv[1:]:   # response files: read, so their objects are seen
+        if a.startswith("@") and os.path.isfile(a[1:]): args += shlex.split(open(a[1:]).read())
+        else: args.append(a)
+    out = next((args[k + 1] for k, a in enumerate(args[:-1]) if a == "-o"), "a.out")
+    tmp = tempfile.mkdtemp(prefix="jacket-cc-")
+    try:
+        o = {"verbose": bool(os.environ.get("JACKET_CC_VERBOSE"))}
+        cmd = [argv[0]] + forward(args, cp, v, out, tmp, False, o)
+        if sum(len(x) + 1 for x in cmd) > 200000:   # long: back into a response file
+            rsp = f"{tmp}/link.rsp"; open(rsp, "w").write(" ".join(shlex.quote(x) for x in cmd[1:])); cmd = [cmd[0], "@" + rsp]
+        sys.exit(subprocess.run(cmd).returncode)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def imports(files, want):
@@ -353,6 +389,9 @@ def imports(files, want):
 # --- main -------------------------------------------------------------------------------------------------------
 
 def main():
+    a1 = sys.argv[1] if len(sys.argv) > 1 else ""
+    if a1 and not a1.startswith("-") and os.path.isfile(a1) and os.access(a1, os.X_OK) and not is_input(a1):
+        return wrap(sys.argv[1:])
     o = parse(sys.argv[1:])
     if o["version"]:
         cp = cuda_path(); ver = cuda_version(cp); mm = ".".join(ver.split(".")[:2])
