@@ -1,0 +1,192 @@
+/* fwd.c: the Mac side of the pass-through. A Mac program calls a Linux library's functions (NVIDIA's libcuda.so,
+ * libcudart.so, ...) as if they were Mac ones: each name it imports is a stub (stubgen.sh, from the program's own
+ * imports) that ends here with its registers. The first call starts Jacket's lxrun as a process of its own (it holds
+ * the hypervisor entitlement; this program needs none and is not changed), shares memory with it (split.h), and
+ * lxrun starts the Linux helper (host.c), which loads the libraries. Each Mac thread then gets a Linux thread that
+ * makes its calls.
+ *
+ * Environment: JACKET_ROOT (the Linux root), JACKET_LIBS (the libraries to load, separated by ':'; default set
+ * when built), JACKET_LXRUN (lxrun; default: next to this library), JACKET_FIRMWARE (the card's firmware),
+ * JACKET_TRACE (print each call and its result). */
+#include <dlfcn.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <servers/bootstrap.h>
+#include <os/os_sync_wait_on_address.h>
+#include "split.h"
+
+#ifndef LX_DEFAULT_LIBS
+#define LX_DEFAULT_LIBS "libcuda.so.1"
+#endif
+extern const char *const lx_names[]; extern const int lx_nnames;
+extern char **environ;
+
+static struct lxboot *lb;
+static pthread_mutex_t slot0_lk = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static uint64_t *fns;
+static __thread struct lxslot *mine;
+static mach_port_t svc, lx_port; static pid_t lx_pid;
+
+/* at exit: drop our right to lxrun's port (lxrun stops when none is left) and wait until it has stopped the card,
+   so the card is free once this program has ended */
+static void stop(void) {
+    mach_port_urefs_t refs = 0;
+    if (!mach_port_get_refs(mach_task_self(), lx_port, MACH_PORT_RIGHT_SEND, &refs) && refs)
+        mach_port_mod_refs(mach_task_self(), lx_port, MACH_PORT_RIGHT_SEND, -(mach_port_delta_t)refs);
+    for (int i = 0; i < 200; i++) { int st; if (waitpid(lx_pid, &st, WNOHANG) == lx_pid) return; usleep(50000); }
+    kill(lx_pid, SIGKILL); waitpid(lx_pid, NULL, 0);
+}
+
+static void run(struct lxslot *s, struct lxcall *c) {
+    s->c = *c;
+    uint32_t q = s->req + 1;
+    __atomic_store_n(&s->req, q, __ATOMIC_RELEASE);
+    os_sync_wake_by_address_any((void *)&s->req, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+    for (;;) {
+        uint32_t r = __atomic_load_n(&s->resp, __ATOMIC_ACQUIRE);
+        for (int i = 0; i < 20000 && r != q; i++) r = __atomic_load_n(&s->resp, __ATOMIC_ACQUIRE);
+        if (r == q) break;
+        os_sync_wait_on_address((void *)&s->resp, r, 4, OS_SYNC_WAIT_ON_ADDRESS_SHARED);
+    }
+    *c = s->c;
+}
+/* a call on the helper's main thread (dlsym, new_worker): few, so one lock */
+static uint64_t call0(uint64_t fn, uint64_t a, uint64_t b) {
+    struct lxcall c = { 0 }; c.fn = fn; c.x[0] = a; c.x[1] = b;
+    pthread_mutex_lock(&slot0_lk); run(&lb->s0, &c); pthread_mutex_unlock(&slot0_lk);
+    return c.x[0];
+}
+
+/* lxrun asks for this program's memory around an address: a memory entry for up to 2 MB of the region there.
+   Code pages go one 16 KB page at a time (lxrun copies them). */
+static void *service(void *u) {
+    mach_port_t self = mach_task_self();
+    for (;;) {
+        struct sp_msg m;
+        if (sp_recv(svc, &m, 0)) continue;
+        if (!m.p.name) continue;
+        if (m.kind == SP_CLAIM) {   /* lxrun wants this range at the same address in both: reserve it, share it */
+            mach_vm_address_t r = m.addr; mach_port_t e = MACH_PORT_NULL;
+            if (!mach_vm_allocate(self, &r, m.size, VM_FLAGS_FIXED)) {
+                memory_object_size_t esz = m.size;
+                if (mach_make_memory_entry_64(self, &esz, r, VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &e, MACH_PORT_NULL)) {
+                    e = MACH_PORT_NULL; mach_vm_deallocate(self, r, m.size); }
+            }
+            sp_send(m.p.name, SP_FAULT_REPLY, e, e ? MACH_MSG_TYPE_MOVE_SEND : MACH_MSG_TYPE_COPY_SEND, m.addr, m.size, 0, e ? 3 : -1);
+            mach_port_deallocate(self, m.p.name);
+            continue;
+        }
+        if (m.kind == SP_MAPS) {   /* this program's memory map, for the Linux side's /proc/self/maps */
+            struct sp_range *o = (struct sp_range *)m.addr; uint64_t cap = m.size / sizeof *o, n = 0;
+            mach_vm_address_t a = 0; mach_vm_size_t sz = 0;
+            while (n < cap) {
+                vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+                if (mach_vm_region(self, &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj)) break;
+                o[n].lo = a; o[n].hi = a + sz; o[n].prot = info.protection; n++; a += sz;
+            }
+            sp_send(m.p.name, SP_FAULT_REPLY, MACH_PORT_NULL, MACH_MSG_TYPE_COPY_SEND, 0, 0, n, 0);
+            mach_port_deallocate(self, m.p.name);
+            continue;
+        }
+        if (m.kind != SP_FAULT) continue;
+        mach_vm_address_t a = m.addr; mach_vm_size_t sz = 0; vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+        mach_port_t e = MACH_PORT_NULL; uint64_t lo = 0, hi = 0; int prot = -1;
+        if (!mach_vm_region(self, &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) &&
+            a <= m.addr && (info.protection & VM_PROT_READ)) {
+            uint64_t pg = vm_page_size;
+            if (info.protection & VM_PROT_EXECUTE) { lo = m.addr & ~(pg - 1); hi = lo + pg; }
+            else {
+                lo = m.addr & ~0x1fffffull; hi = lo + 0x200000;
+                if (lo < a) lo = a;
+                if (hi > a + sz) hi = a + sz;
+            }
+            memory_object_size_t esz = hi - lo;
+            int want = (info.protection & VM_PROT_WRITE) && !(info.protection & VM_PROT_EXECUTE) ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ;
+            if (!mach_make_memory_entry_64(self, &esz, lo, want | MAP_MEM_VM_SHARE, &e, MACH_PORT_NULL)) { prot = info.protection; hi = lo + esz; }
+            else e = MACH_PORT_NULL;
+        }
+        sp_send(m.p.name, SP_FAULT_REPLY, e, e ? MACH_MSG_TYPE_MOVE_SEND : MACH_MSG_TYPE_COPY_SEND, lo, hi - lo, 0, prot);
+        mach_port_deallocate(self, m.p.name);
+    }
+    return NULL;
+}
+
+static void boot(void) {
+    const char *root = getenv("JACKET_ROOT"), *libs = getenv("JACKET_LIBS"), *lx = getenv("JACKET_LXRUN");
+    if (!root) { fprintf(stderr, "Jacket: JACKET_ROOT must name the Linux root\n"); return; }
+    if (!libs) libs = LX_DEFAULT_LIBS;
+    char here[1100] = "", lxp[1100];
+    { Dl_info di; if (dladdr((void *)boot, &di) && di.dli_fname) { snprintf(here, sizeof here, "%s", di.dli_fname); char *sl = strrchr(here, '/'); if (sl) *sl = 0; } }
+    if (!lx) { snprintf(lxp, sizeof lxp, "%s/lxrun", here); lx = lxp; }
+    /* lxrun's command line and environment (this program's own environment is left as it is) */
+    char ld[4096]; snprintf(ld, sizeof ld, "%s/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", root);
+    char *l = strdup(libs); int n = 3; for (char *c = l; *c; c++) if (*c == ':') n++;
+    char **argv = calloc(n + 2, sizeof *argv); int k = 0;
+    argv[k++] = (char *)lx; argv[k++] = ld; argv[k++] = "/usr/local/bin/jacket-host";
+    for (char *t = strtok(l, ":"); t; t = strtok(NULL, ":")) argv[k++] = t;
+    int ne = 0; while (environ[ne]) ne++;
+    char **envp = calloc(ne + 4, sizeof *envp); int ei = 0;
+    for (int i = 0; i < ne; i++) envp[ei++] = environ[i];
+    envp[ei++] = "LXRUN_CLIENT=1";
+    char rootv[4200]; snprintf(rootv, sizeof rootv, "LXRUN_ROOT=%s", root); if (!getenv("LXRUN_ROOT")) envp[ei++] = rootv;
+    char vd[1200]; snprintf(vd, sizeof vd, "LXRUN_VDSO=%s/vdso.so", here); if (!getenv("LXRUN_VDSO")) envp[ei++] = vd;
+
+    mach_port_t self = mach_task_self(), rp, lxp_port;
+    mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &rp); mach_port_insert_right(self, rp, rp, MACH_MSG_TYPE_MAKE_SEND);
+    posix_spawnattr_t at; posix_spawnattr_init(&at); posix_spawnattr_setspecialport_np(&at, rp, TASK_BOOTSTRAP_PORT);
+    pid_t pid;
+    if (posix_spawn(&pid, lx, NULL, &at, argv, envp)) { perror("Jacket: can't start lxrun"); return; }
+    posix_spawnattr_destroy(&at);
+    struct sp_msg m;
+    if (sp_recv(rp, &m, 30000) || m.kind != SP_HELLO) { fprintf(stderr, "Jacket: lxrun did not answer\n"); kill(pid, SIGTERM); return; }
+    lxp_port = m.p.name;
+    sp_send(lxp_port, SP_BOOTSTRAP, bootstrap_port, MACH_MSG_TYPE_COPY_SEND, 0, 0, 0, 0);
+    /* the shared region: somewhere free here that is also free in lxrun */
+    mach_vm_address_t hint = SP_REGION_HINT; int ok = 0;
+    for (int tries = 0; tries < 8 && !ok; tries++, hint += SP_REGION_SIZE / 4) {
+        mach_vm_address_t r = hint;
+        if (mach_vm_allocate(self, &r, SP_REGION_SIZE, VM_FLAGS_FIXED) && (r = 0, mach_vm_allocate(self, &r, SP_REGION_SIZE, VM_FLAGS_ANYWHERE))) continue;
+        memory_object_size_t sz = SP_REGION_SIZE; mach_port_t e;
+        if (mach_make_memory_entry_64(self, &sz, r, VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &e, MACH_PORT_NULL)) { mach_vm_deallocate(self, r, SP_REGION_SIZE); continue; }
+        sp_send(lxp_port, SP_REGION, e, MACH_MSG_TYPE_MOVE_SEND, r, sz, 0, 0);
+        if (sp_recv(rp, &m, 30000) || m.kind != SP_REGION_OK) break;
+        if (m.val) ok = 1; else mach_vm_deallocate(self, r, SP_REGION_SIZE);
+    }
+    if (!ok) { fprintf(stderr, "Jacket: no address space to share with lxrun\n"); kill(pid, SIGTERM); return; }
+    mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &svc);
+    sp_send(lxp_port, SP_SERVICE, svc, MACH_MSG_TYPE_MAKE_SEND, 0, 0, 0, 0);
+    pthread_t t; pthread_create(&t, NULL, service, NULL); pthread_detach(t);
+    for (;;) {   /* the card starts and the libraries load: wait, as long as lxrun lives */
+        kern_return_t kr = sp_recv(rp, &m, 1000);
+        if (!kr && m.kind == SP_READY) break;
+        int st; if (kr == MACH_RCV_TIMED_OUT && waitpid(pid, &st, WNOHANG) == pid) { fprintf(stderr, "Jacket: the Linux side did not start\n"); return; }
+    }
+    lb = (struct lxboot *)m.addr;
+    fns = calloc(lx_nnames, sizeof *fns);
+    lx_port = lxp_port; lx_pid = pid; atexit(stop);
+}
+
+__attribute__((visibility("hidden"))) void lx_fwd_call(struct lxcall *c, int idx) {
+    pthread_once(&once, boot);
+    if (!lb) { c->x[0] = 999; return; }   /* the error code both CUDA APIs use for "unknown" */
+    uint64_t fn = __atomic_load_n(&fns[idx], __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = call0(lb->r.dlsym, 0 /* RTLD_DEFAULT */, (uint64_t)lx_names[idx]);
+        if (!fn) { fprintf(stderr, "Jacket: %s is not in the loaded libraries\n", lx_names[idx]); c->x[0] = 999; return; }
+        __atomic_store_n(&fns[idx], fn, __ATOMIC_RELEASE);
+    }
+    if (!mine) mine = (struct lxslot *)call0(lb->r.new_worker, 0, 0);
+    c->fn = fn;
+    static int trace = -1; if (trace < 0) trace = getenv("JACKET_TRACE") != NULL;
+    if (trace) fprintf(stderr, "Jacket: %s(%llx, %llx, %llx)\n", lx_names[idx], (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2]);
+    run(mine, c);
+    if (trace) fprintf(stderr, "Jacket: %s = %lld\n", lx_names[idx], (long long)c->x[0]);
+}

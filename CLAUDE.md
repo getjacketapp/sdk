@@ -1,8 +1,15 @@
 # Guidance for AI contributors
 
-The Jacket SDK (github.com/getjacketapp/sdk, MIT; private until the owner makes it public): build CUDA programs
-for Apple silicon Macs with LLVM's clang. They run on an NVIDIA eGPU through Jacket's core
-(github.com/getjacketapp/jacket, private). Anyone may use the SDK to build arm64 macOS CUDA code.
+The Jacket SDK (github.com/getjacketapp/sdk, MIT, public): build CUDA programs for Apple silicon Macs with
+LLVM's clang. They run on an NVIDIA eGPU through Jacket's core (github.com/getjacketapp/jacket, private), which
+loads NVIDIA's own unmodified Linux libraries on the user's Mac. Anyone may use the SDK to build arm64 macOS CUDA
+code.
+
+- `include/`: API declarations written by hand from NVIDIA's public docs.
+- `forward/`: the program side of the pass-through. A forwarding library gets one stub per name the program
+  imports; each call goes, registers unchanged, to the function of that name in NVIDIA's library, run by the
+  core's lxrun. `split.h` and `lxcall.h` are the protocol, shared with the core: change them in step with it.
+- `examples/`: built by `make`; running them needs Jacket and a card.
 
 ## NVIDIA's files: never read (most important rule)
 
@@ -18,7 +25,7 @@ for Apple silicon Macs with LLVM's clang. They run on an NVIDIA eGPU through Jac
   ask the owner.
 - Compile errors that point into an NVIDIA header: build with `-fno-caret-diagnostics` so its lines aren't
   printed, and work from the message and public docs.
-- Nothing of NVIDIA's is committed or shipped here; nothing of Jacket's core either.
+- Nothing of NVIDIA's is committed or shipped here. Of Jacket's core only what the owner moved here.
 
 ## Other rules
 
