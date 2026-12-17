@@ -304,7 +304,17 @@ def compile_cu(o, cp, src, obj, tmp):
     # names (mangling version 17), for the GPU target it puts them in; the runtime finds a kernel by the name the
     # host registers, so a constrained kernel (CCCL's) would be "not found" at launch
     dev += ["-fclang-abi-compat=17"]
+    # no lifetime markers: code that touches a local after its scope ended (PyTorch's memory-efficient attention
+    # does, through CUTLASS) works with nvcc, while LLVM drops the stores into it as dead and the kernel reads garbage
+    dev += ["-Xclang", "-disable-lifetime-markers"]
+    # locals start at zero: code that reads a local before writing it (the same attention's backward pass does) gets
+    # whatever the register held with nvcc, usually harmless; LLVM may turn the read into anything, NaN included
+    dev += ["-ftrivial-auto-var-init=zero"]
+    # no type-based alias analysis: CUTLASS reads the same memory through different types (fragments); nvcc's
+    # optimiser leaves that alone, LLVM's may reorder it (wrong gradients in the same attention, head size > 64)
+    dev += ["-fno-strict-aliasing"]
     if o["fast"]: dev += ["-fgpu-approx-transcendentals", "-fcuda-flush-denormals-to-zero"]
+    dev += os.environ.get("JACKET_CC_DEV_FLAGS", "").split()   # extra clang flags for the GPU side only (testing)
     images = []
     for n in sorted(o["ptx"] | o["cubin"], key=lambda s: (int(s.rstrip("af")), s)):
         if o["verbose"]: print(f"#$ # GPU code: -arch compute_{n.rstrip('af')} -code sm_{n}", file=sys.stderr)
@@ -336,7 +346,7 @@ def kernel_names(images, obj, src):
     ents = set(re.findall(r"\.entry (\S+?)\(", open(ptx).read()))
     if not ents: return
     regs = {x for x in subprocess.run(["strings", "-a", "-n", "8", obj], capture_output=True, text=True).stdout.split()
-            if x.startswith("_Z")}
+            if re.fullmatch(r"_Z[A-Za-z0-9_.$]{6,}", x)}
     miss = sorted(regs - ents)
     if miss:
         print(f"jacket-cc: warning: {src}: {len(miss)} kernels registered under a name the GPU code doesn't have "
