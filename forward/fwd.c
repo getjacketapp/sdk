@@ -8,8 +8,10 @@
  * One copy per process (libjacket-forward.dylib): each program or library that calls NVIDIA's has a table of its
  * own (table.h, linked into it), passed with every call; its libraries load the first time it's used.
  *
- * Environment: JACKET_ROOT (the Linux root), JACKET_LIBS (more libraries to load at start, separated by ':'),
- * JACKET_LXRUN (lxrun; default: next to this library), JACKET_FIRMWARE (the card's firmware),
+ * Where Jacket installs it (JK_RUNTIME_DIR, /Library/Application Support/Jacket/runtime) it has lxrun, vdso.so, the
+ * Linux root (root/) and the card's firmware (firmware/) beside it, and needs no settings. Environment, to use
+ * others: JACKET_ROOT (the Linux root), JACKET_LIBS (more libraries to load at start, separated by ':'),
+ * JACKET_LXRUN (lxrun), JACKET_FIRMWARE (the card's firmware),
  * JACKET_TRACE (print each call and its result). */
 #include <dlfcn.h>
 #include <errno.h>
@@ -193,11 +195,12 @@ static void *service(void *u) {
 
 static void boot(void) {
     const char *root = getenv("JACKET_ROOT"), *libs = getenv("JACKET_LIBS"), *lx = getenv("JACKET_LXRUN");
-    if (!root) { fprintf(stderr, "Jacket: JACKET_ROOT must name the Linux root\n"); return; }
+    char here[1100] = "", lxp[1100], rootp[1200];
+    { Dl_info di; if (dladdr((void *)boot, &di) && di.dli_fname) { snprintf(here, sizeof here, "%s", di.dli_fname); char *sl = strrchr(here, '/'); if (sl) *sl = 0; } }
+    if (!root) { snprintf(rootp, sizeof rootp, "%s/root", here); root = rootp; }   /* as Jacket installs it (JK_RUNTIME_DIR) */
+    if (access(root, F_OK)) { fprintf(stderr, "Jacket: no Linux root at %s: is Jacket installed? (or set JACKET_ROOT)\n", root); return; }
     char all[4096]; snprintf(all, sizeof all, "%s%s%s", libs ? libs : "", libs && *first_libs ? ":" : "", first_libs);
     libs = all;
-    char here[1100] = "", lxp[1100];
-    { Dl_info di; if (dladdr((void *)boot, &di) && di.dli_fname) { snprintf(here, sizeof here, "%s", di.dli_fname); char *sl = strrchr(here, '/'); if (sl) *sl = 0; } }
     if (!lx) { snprintf(lxp, sizeof lxp, "%s/lxrun", here); lx = lxp; }
     /* lxrun's command line and environment (this program's own environment is left as it is) */
     char ld[4096]; snprintf(ld, sizeof ld, "%s/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", root);
@@ -206,11 +209,12 @@ static void boot(void) {
     argv[k++] = (char *)lx; argv[k++] = ld; argv[k++] = "/usr/local/bin/jacket-host";
     for (char *t = strtok(l, ":"); t; t = strtok(NULL, ":")) argv[k++] = t;
     int ne = 0; while (environ[ne]) ne++;
-    char **envp = calloc(ne + 4, sizeof *envp); int ei = 0;
+    char **envp = calloc(ne + 5, sizeof *envp); int ei = 0;
     for (int i = 0; i < ne; i++) envp[ei++] = environ[i];
     envp[ei++] = "LXRUN_CLIENT=1";
     char rootv[4200]; snprintf(rootv, sizeof rootv, "LXRUN_ROOT=%s", root); if (!getenv("LXRUN_ROOT")) envp[ei++] = rootv;
     char vd[1200]; snprintf(vd, sizeof vd, "LXRUN_VDSO=%s/vdso.so", here); if (!getenv("LXRUN_VDSO")) envp[ei++] = vd;
+    char fw[1200]; snprintf(fw, sizeof fw, "JACKET_FIRMWARE=%s/firmware", here); if (!getenv("JACKET_FIRMWARE")) envp[ei++] = fw;
 
     mach_port_t self = mach_task_self(), rp, lxp_port;
     mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &rp); mach_port_insert_right(self, rp, rp, MACH_MSG_TYPE_MAKE_SEND);
@@ -276,7 +280,9 @@ static int card_arch(void) {
 static void pick_image(struct lxcall *c) {
     struct wrap { int magic, version; const void *image; void *unused; } *w = (struct wrap *)c->x[0];
     if (!w || !w->image || memcmp(w->image, JK_IMAGES_MAGIC, 8)) return;
-    const struct jk_images *im = w->image; int arch = card_arch(), best = jk_pick(im, arch);
+    const struct jk_images *im = w->image;
+    if (im->version > JK_IMAGES_VERSION) { fprintf(stderr, "Jacket: GPU code built with a newer Jacket SDK (image format %u); update Jacket\n", im->version); return; }
+    int arch = card_arch(), best = jk_pick(im, arch);
     if (best < 0) { fprintf(stderr, "Jacket: no GPU code here for compute capability %d.%d\n", arch / 10, arch % 10); return; }
     const struct jk_image *e = &im->e[best]; const void *img = (const char *)im + e->off;
     if (e->usize != e->size) {   /* inflated once; kept, as the registration is */
@@ -319,7 +325,7 @@ static int kind_of(const char *n) {
 #define JK_DYN 4096   /* the stubs in fwd.S */
 static const char *dyn_names[JK_DYN + 1];
 static uint64_t dyn_fns[JK_DYN + 1];
-__attribute__((visibility("hidden"))) struct jk_table jk_dyn_table = { dyn_names, JK_DYN, "", dyn_fns, -2, 1 };
+__attribute__((visibility("hidden"))) struct jk_table jk_dyn_table = { JK_TABLE_MAGIC, JK_TABLE_VERSION, dyn_names, JK_DYN, "", dyn_fns, -2, 1 };
 extern const char jk_dyn_stubs[];   /* fwd.S: 8 bytes each */
 static pthread_mutex_t dyn_lk = PTHREAD_MUTEX_INITIALIZER;
 static int dyn_n;
@@ -339,6 +345,10 @@ static uint64_t dyn_stub(uint64_t lx, const char *sym) {
 }
 
 __attribute__((visibility("default"))) void jk_fwd_call(struct lxcall *c, int idx, struct jk_table *t) {
+    if (t->magic != JK_TABLE_MAGIC || t->version > JK_TABLE_VERSION) {   /* built with a newer SDK than this Jacket */
+        static int said; if (!said++) fprintf(stderr, "Jacket: a library here was built with a newer Jacket SDK (table %s %u); update Jacket\n", t->magic == JK_TABLE_MAGIC ? "version" : "format", t->magic == JK_TABLE_MAGIC ? t->version : 0);
+        c->x[0] = 999; return;   /* "unknown" in both CUDA APIs */
+    }
     if (!first_libs) __atomic_store_n(&first_libs, t->libs, __ATOMIC_RELEASE);
     pthread_once(&once, boot_first);
     if (!lb) { c->x[0] = 999; return; }   /* the error code both CUDA APIs use for "unknown" */

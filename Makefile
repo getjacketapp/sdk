@@ -9,7 +9,7 @@ OUT  ?= out
 # toolkit is needed. Linking: forward/link.sh, stubs for the names each program imports, and the SDK's
 # lib/libjacket-forward.dylib (the one forwarder per process).
 export LLVM
-FWD = -Llib -ljacket-forward -Wl,-rpath,$(CURDIR)/lib
+FWD = -Llib -ljacket-forward -Wl,-rpath,"/Library/Application Support/Jacket/runtime" -Wl,-rpath,$(CURDIR)/lib
 
 .PHONY: all clean
 all: $(OUT)/driver_add $(OUT)/call_cost $(OUT)/runtime_add $(OUT)/host_callback

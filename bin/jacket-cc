@@ -27,6 +27,10 @@ SHIMS, FWD, TOOLS = f"{SDK}/clang", f"{SDK}/forward", f"{SDK}/tools"
 LLVM = os.environ.get("LLVM", "/opt/homebrew/opt/llvm/bin")
 CXX, CC = f"{LLVM}/clang++", f"{LLVM}/clang"
 ME = os.path.realpath(__file__)
+# where Jacket installs the forwarder (libjacket-forward.dylib, with lxrun, the Linux root and firmware beside it):
+# what is built here looks for it there first; this SDK's lib/ comes second unless JACKET_CC_SDK_RPATH=0 (release
+# builds: no path of the build machine in what ships)
+RUNTIME = "/Library/Application Support/Jacket/runtime"
 
 # every generation Jacket's cards cover (Ampere to Blackwell), plus PTX for later ones: the default and "native"
 DEFAULT = ({"80"}, {"80", "86", "89", "90", "100a", "120a"})   # (PTX, machine code)
@@ -294,7 +298,7 @@ def pack(out, images):
     for arch, kind, data, usize in items:
         pad = (-off) % 16; body += b"\0" * pad; off += pad
         table += struct.pack("<IIQQQ", arch, kind, off, len(data), usize); body += data; off += len(data)
-    open(out, "wb").write(b"JKIMAGES" + struct.pack("<II", len(items), 0) + table + body)
+    open(out, "wb").write(b"JKIMAGES" + struct.pack("<II", len(items), 1) + table + body)   # version 1 (forward/images.h)
 
 
 def compile_cu(o, cp, src, obj, tmp):
@@ -472,7 +476,8 @@ def forward(args, cp, v, out, tmp, cudart, o):
         pat = "^(" + "|".join(dict.fromkeys(LIBS[n] for n in want)) + ")"
         fo = f"{tmp}/{os.path.basename(out)}.{os.getpid()}-forward.o"
         run(["bash", f"{FWD}/link.sh", fo, pat, libs] + objs, o, stdout=subprocess.DEVNULL if not o["verbose"] else None)
-        rest += [fo, f"-L{SDK}/lib", "-ljacket-forward", f"-Wl,-rpath,{SDK}/lib"]
+        rest += [fo, f"-L{SDK}/lib", "-ljacket-forward", f"-Wl,-rpath,{RUNTIME}"]
+        if os.environ.get("JACKET_CC_SDK_RPATH", "1") != "0": rest.append(f"-Wl,-rpath,{SDK}/lib")   # development: this SDK's own
     return rest
 
 

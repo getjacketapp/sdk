@@ -13,7 +13,7 @@ n=$(echo "$names" | grep -c . || true)
   echo "#include \"table.h\""
   echo "static const char *const names[] = {"; for x in $names; do echo "  \"$x\","; done; echo "  0 };"
   echo "static uint64_t fns[$n + 1];"
-  echo "__attribute__((visibility(\"hidden\"), used)) struct jk_table jk_local_table = { names, $n, \"$libs\", fns, -2, 0 };"
+  echo "__attribute__((visibility(\"hidden\"), used)) struct jk_table jk_local_table = { JK_TABLE_MAGIC, JK_TABLE_VERSION, names, $n, \"$libs\", fns, -2, 0 };"
   echo "__asm__(\".text\\n.p2align 2\\n\""
   i=0; for x in $names; do
     printf '  ".private_extern _%s\\n_%s: mov w9, #%d\\n b Ljk_common\\n"\n' "$x" "$x" $i; i=$((i + 1)); done

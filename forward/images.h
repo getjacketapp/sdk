@@ -11,7 +11,8 @@
 enum { JK_CUBIN = 0, JK_CUBIN_EXACT = 1, JK_PTX = 2 };
 struct jk_image { uint32_t arch, kind; uint64_t off, size, usize; };   /* arch: major * 10 + minor; off from the
                                        start; usize != size: zlib-compressed, usize once inflated */
-struct jk_images { char magic[8]; uint32_t n, pad; struct jk_image e[]; };
+#define JK_IMAGES_VERSION 1   /* as the table's (table.h): the forwarder takes every version up to its own */
+struct jk_images { char magic[8]; uint32_t n, version; struct jk_image e[]; };
 /* the image for cards of compute capability arch (0: unknown, or cards that differ): its index, or -1 */
 static inline int jk_pick(const struct jk_images *im, int arch) {
     int best = -1;
