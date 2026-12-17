@@ -6,9 +6,11 @@ loads NVIDIA's own unmodified Linux libraries on the user's Mac. Anyone may use 
 code.
 
 - `include/`: API declarations written by hand from NVIDIA's public docs.
-- `forward/`: the program side of the pass-through. A forwarding library gets one stub per name the program
-  imports; each call goes, registers unchanged, to the function of that name in NVIDIA's library, run by the
-  core's lxrun. `split.h` and `lxcall.h` are the protocol, shared with the core: change them in step with it.
+- `bin/jacket-cc` (also `bin/nvcc`): the compiler driver, nvcc's command line on clang. Python (a build tool).
+- `forward/`: the program side of the pass-through. Each program or library links stubs for the names it imports
+  (stubgen.sh) and calls `libjacket-forward.dylib` (fwd.c), one per process; each call goes, registers
+  unchanged, to the function of that name in NVIDIA's library, run by the core's lxrun. `split.h`, `lxcall.h` and
+  `images.h` are shared with the core: change them in step with it.
 - `examples/`: built by `make`; running them needs Jacket and a card.
 
 ## NVIDIA's files: never read (most important rule)
@@ -25,6 +27,8 @@ code.
   ask the owner.
 - Compile errors that point into an NVIDIA header: build with `-fno-caret-diagnostics` so its lines aren't
   printed, and work from the message and public docs.
+- Never look at preprocessor output (`-E`, `-dM`, `-save-temps`) of code that includes NVIDIA's headers: it
+  holds their text. Check what a compiler defines by compiling a test that prints it, never by preprocessing.
 - Nothing of NVIDIA's is committed or shipped here. Of Jacket's core only what the owner moved here.
 
 ## Other rules

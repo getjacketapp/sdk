@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""jacket-cc: the Jacket SDK's CUDA compiler driver for Apple silicon Macs, built on LLVM's clang.
+
+It takes nvcc's command line, so build systems that expect nvcc (CMake's CUDA language, setup.py extensions, plain
+Makefiles) work unchanged; the SDK's toolkit view (below) has it as bin/nvcc. For each .cu file it compiles the GPU
+code for every requested card generation (machine code with NVIDIA's nvJitLink run by Jacket's lxrun, when
+JACKET_LXRUN and JACKET_ROOT are set; else PTX), packs them (forward/images.h) and compiles the Mac side with the
+pack embedded. Linking adds stubs (forward/) for the CUDA names the objects import, in place of NVIDIA's libraries, which Jacket
+loads on the user's Mac; they call libjacket-forward.dylib (the SDK's lib/), the one forwarder per process.
+
+Environment:
+  CUDA_PATH           NVIDIA's toolkit folder (headers, nvvm/libdevice, the Linux libraries), downloaded from NVIDIA
+  JACKET_CUDA_VERSION its version (else read from CUDA_PATH/.jacket-cuda-version), e.g. 13.5.79
+  JACKET_LXRUN, JACKET_ROOT   Jacket's lxrun and Linux root: machine code ahead of time (else PTX only)
+  LLVM                clang's bin folder (default /opt/homebrew/opt/llvm/bin)
+
+Toolkit view (made on first use, in ~/Library/Caches/Jacket/sdk): bin/nvcc (this driver), include and nvvm
+(NVIDIA's, linked), lib/ with Mac placeholders of NVIDIA's library names (libcudart.dylib, ...). A link through this
+driver replaces those with the forwarding library; a link without it fails (the placeholders are empty).
+
+Not supported yet: relocatable device code (-rdc, -dc, -dlink of real device code), .ptx/.cubin inputs.
+"""
+import hashlib, os, re, shlex, shutil, struct, subprocess, sys, tempfile, zlib
+
+SDK = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SHIMS, FWD, TOOLS = f"{SDK}/clang", f"{SDK}/forward", f"{SDK}/tools"
+LLVM = os.environ.get("LLVM", "/opt/homebrew/opt/llvm/bin")
+CXX, CC = f"{LLVM}/clang++", f"{LLVM}/clang"
+ME = os.path.realpath(__file__)
+
+# every generation Jacket's cards cover (Ampere to Blackwell), plus PTX for later ones: the default and "native"
+DEFAULT = ({"80"}, {"80", "86", "89", "90", "100a", "120a"})   # (PTX, machine code)
+
+# NVIDIA's library names (public): the names each one exports (for the forwarder) and its Linux file
+LIBS = {
+    "cudart": r"_*cuda", "cudart_static": r"_*cuda", "cuda": r"cu[A-Z]", "cublas": r"cublas", "cublasLt": r"cublas",
+    "cublas_static": r"cublas", "cublasLt_static": r"cublas", "cufft": r"cufft", "cufftw": r"fftw", "curand": r"curand",
+    "cusolver": r"cusolver", "cusparse": r"cusparse", "nvrtc": r"nvrtc", "nvJitLink": r"nvJitLink",
+    "nvidia-ml": r"nvml", "cupti": r"cupti", "nvToolsExt": r"nvtx",
+}
+NOLINK = {"cudadevrt", "culibos", "rt", "pthread", "dl"}   # nothing to forward: device runtime, Linux system libraries
+SONAME = {"cuda": "libcuda.so.1", "nvidia-ml": "libnvidia-ml.so.1"}   # the driver's own, not in the toolkit
+
+
+def die(msg, code=1):
+    print(f"nvcc (jacket-cc): {msg}", file=sys.stderr); sys.exit(code)
+
+
+def cuda_path(need=True):
+    cp = os.environ.get("CUDA_PATH") or os.environ.get("CUDA_HOME")
+    if not cp:   # called as the view's bin/nvcc: the view knows its toolkit
+        v = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
+        if os.path.exists(f"{v}/.cuda-path"): cp = open(f"{v}/.cuda-path").read().strip()
+    if not cp or not os.path.isdir(f"{cp}/include"):
+        if not need: return None
+        die("set CUDA_PATH to NVIDIA's toolkit folder (with include/)")
+    return os.path.realpath(cp)
+
+
+def cuda_version(cp):
+    v = os.environ.get("JACKET_CUDA_VERSION")
+    if not v and os.path.exists(f"{cp}/.jacket-cuda-version"): v = open(f"{cp}/.jacket-cuda-version").read().strip()
+    if not v or not re.fullmatch(r"\d+\.\d+(\.\d+)?", v):
+        die("the toolkit's version is unknown: set JACKET_CUDA_VERSION (e.g. 13.5.79, from NVIDIA's package names)")
+    return (v + ".0")[: len(v) + 2] if v.count(".") == 1 else v
+
+
+def soname(name, cp):
+    if name in SONAME: return SONAME[name]
+    base = name.removesuffix("_static")
+    found = sorted((f for f in os.listdir(f"{cp}/lib") if f.startswith(f"lib{base}.so.")), key=len) if os.path.isdir(f"{cp}/lib") else []
+    return found[0] if found else f"lib{base}.so"
+
+
+def view(cp):
+    """the Mac view of the toolkit (see the top): made once per toolkit and SDK"""
+    key = hashlib.sha1(f"{cp}\0{SDK}".encode()).hexdigest()[:12]
+    v = os.path.expanduser(f"~/Library/Caches/Jacket/sdk/toolkit-{key}")
+    if os.path.exists(f"{v}/.ready"): return v
+    tmp = f"{v}.new.{os.getpid()}"; shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(f"{tmp}/bin"); os.makedirs(f"{tmp}/lib/stubs")
+    for d in ("include", "nvvm"):
+        if os.path.exists(f"{cp}/{d}"): os.symlink(f"{cp}/{d}", f"{tmp}/{d}")
+    os.symlink(ME, f"{tmp}/bin/nvcc")
+    open(f"{tmp}/.cuda-path", "w").write(cp + "\n")
+    empty_c = f"{tmp}/empty.c"; open(empty_c, "w").write("/* placeholder: linked through jacket-cc only */\n")
+    subprocess.run([CC, "-c", empty_c, "-o", f"{tmp}/empty.o"], check=True)
+    for n in LIBS:
+        if n.endswith("_static"):
+            subprocess.run(["ar", "rcs", f"{tmp}/lib/lib{n}.a", f"{tmp}/empty.o"], check=True)
+        else:
+            subprocess.run([CC, "-dynamiclib", f"{tmp}/empty.o", "-install_name", f"@rpath/lib{n}.dylib",
+                            "-o", f"{tmp}/lib/lib{n}.dylib"], check=True)
+    for n in ("cudadevrt", "culibos"):
+        subprocess.run(["ar", "rcs", f"{tmp}/lib/lib{n}.a", f"{tmp}/empty.o"], check=True)
+    for n in ("cuda", "nvidia-ml"):
+        os.symlink(f"../lib{n}.dylib", f"{tmp}/lib/stubs/lib{n}.dylib")
+    for f in ("empty.c", "empty.o"): os.remove(f"{tmp}/{f}")
+    open(f"{tmp}/.ready", "w").close()
+    try: os.rename(tmp, v)
+    except OSError: shutil.rmtree(tmp, ignore_errors=True)   # made meanwhile by another run
+    return v
+
+
+# --- the command line -------------------------------------------------------------------------------------------
+
+def expand(args):
+    """--options-file/-optf FILE and @FILE, read in place"""
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--options-file", "-optf") and i + 1 < len(args): files = args[i + 1].split(","); i += 2
+        elif a.startswith(("--options-file=", "-optf=")): files = a.split("=", 1)[1].split(","); i += 1
+        elif a.startswith("@") and os.path.isfile(a[1:]): files = [a[1:]]; i += 1
+        else: out.append(a); i += 1; continue
+        for f in files: out += expand(shlex.split(open(f).read()))
+    return out
+
+
+def arch_targets(spec_arch, spec_codes, ptx, cubin):
+    """nvcc's -arch/-code/-gencode into PTX and machine-code targets (numbers like 86, 120a)"""
+    def num(s): return re.sub(r"^(sm_|compute_|lto_)", "", s)
+    if spec_arch in ("native", "all", "all-major"):
+        ptx |= DEFAULT[0]; cubin |= DEFAULT[1]; return
+    a = num(spec_arch)
+    if not spec_codes:   # -arch=sm_NN: machine code and PTX; -arch=compute_NN: PTX
+        ptx.add(a)
+        if spec_arch.startswith("sm_"): cubin.add(a)
+        return
+    for c in spec_codes:
+        if c.startswith("sm_"): cubin.add(num(c))
+        elif c.startswith("compute_"): ptx.add(num(c))
+
+
+def parse(argv):
+    o = dict(srcs=[], inputs=[], out=None, mode="link", common=[], host=[], dev=[], link=[], xcompiler=[], dep=[], unknown=[],
+             ptx=set(), cubin=set(), verbose=False, keep=None, shared=False, lang=None, cudart="shared",
+             fast=False, debug_dev=False, maxreg=None, version=False, lib=False, rdc=False)
+    arch, codes = None, []
+    args = expand(argv); i = 0
+
+    def val(a, names):
+        """the value of an option written -opt=V, -opt V or (one letter) -oV"""
+        nonlocal i
+        for n in names:
+            if a == n: i += 1; return args[i] if i < len(args) else die(f"{a} needs a value", 2)
+            if a.startswith(n + "="): return a[len(n) + 1:]
+        return None
+
+    while i < len(args):
+        a = args[i]
+        if a in ("--version", "-V"): o["version"] = True
+        elif a in ("-v", "--verbose"): o["verbose"] = True
+        elif a in ("-c", "--compile"): o["mode"] = "compile"
+        elif a in ("-E", "--preprocess"): o["mode"] = "preprocess"
+        elif a in ("-M", "--generate-dependencies"): o["mode"] = "deps"; o["dep"].append("-M")
+        elif a in ("-MM", "--generate-nonsystem-dependencies"): o["mode"] = "deps"; o["dep"].append("-MM")
+        elif a in ("-MD", "--generate-dependencies-with-compile"): o["dep"].append("-MD")
+        elif a in ("-MMD", "--generate-nonsystem-dependencies-with-compile"): o["dep"].append("-MMD")
+        elif (v := val(a, ["-MF", "--dependency-output"])) is not None: o["dep"] += ["-MF", v]
+        elif (v := val(a, ["-MT", "--dependency-target-name"])) is not None: o["dep"] += ["-MT", v]
+        elif a in ("-MP", "--generate-dependency-targets"): o["dep"].append("-MP")
+        elif a in ("-shared", "--shared"): o["shared"] = True
+        elif a in ("-lib", "--lib"): o["lib"] = True
+        elif a in ("-dlink", "--device-link"): o["mode"] = "dlink"
+        elif a in ("-dc", "--device-c", "-rdc=true", "--relocatable-device-code=true") or a == "-rdc" and args[i + 1:i + 2] == ["true"]:
+            o["rdc"] = True
+        elif (v := val(a, ["-o", "--output-file"])) is not None: o["out"] = v
+        elif (v := val(a, ["-x", "--x"])) is not None: o["lang"] = v
+        elif (v := val(a, ["-arch", "--gpu-architecture"])) is not None: arch = v
+        elif (v := val(a, ["-code", "--gpu-code"])) is not None: codes += v.split(",")
+        elif (v := val(a, ["-gencode", "--generate-code"])) is not None:
+            kv = dict(p.split("=", 1) for p in re.split(r",(?![^\[]*\])", v.strip('"')) if "=" in p)
+            for ar in kv.get("arch", "").strip("[]").split(","):
+                arch_targets(ar, [c for c in kv.get("code", ar).strip("[]").split(",") if c], o["ptx"], o["cubin"])
+        elif (v := val(a, ["-Xcompiler", "--compiler-options"])) is not None: o["xcompiler"] += split_x(v)
+        elif (v := val(a, ["-Xlinker", "--linker-options"])) is not None:
+            for p in split_x(v): o["link"] += ["-Xlinker", p]
+        elif (v := val(a, ["-Xptxas", "--ptxas-options", "-Xnvlink", "--nvlink-options", "-Xfatbinary",
+                           "--fatbin-options", "-Xarchive", "--archive-options", "-ccbin", "--compiler-bindir",
+                           "--keep-dir", "-keep-dir", "-t", "--threads", "-compress-mode", "--compress-mode",
+                           "-diag-suppress", "--diag-suppress", "--diag_suppress", "-split-compile",
+                           "--split-compile", "--input-drive-prefix", "--dependency-drive-prefix",
+                           "--drive-prefix", "-time", "--time", "--list-gpu-arch", "-ptxas-options"])) is not None:
+            if a.lstrip("-").startswith("keep-dir"): o["keep"] = v
+        elif (v := val(a, ["-maxrregcount", "--maxrregcount"])) is not None: o["maxreg"] = v
+        elif (v := val(a, ["-cudart", "--cudart"])) is not None: o["cudart"] = v
+        elif (v := val(a, ["-std", "--std"])) is not None: o["common"].append(f"-std={v}")
+        elif (v := val(a, ["--default-stream", "-default-stream"])) is not None:
+            if v == "per-thread": o["common"].append("-DCUDA_API_PER_THREAD_DEFAULT_STREAM=1")
+        elif (v := val(a, ["-ftz", "--ftz"])) is not None:
+            if v == "true": o["dev"].append("-fcuda-flush-denormals-to-zero")
+        elif (v := val(a, ["-fmad", "--fmad"])) is not None:
+            if v == "false": o["dev"].append("-ffp-contract=off")
+        elif (v := val(a, ["-prec-div", "--prec-div", "-prec-sqrt", "--prec-sqrt"])) is not None: pass
+        elif a in ("-use_fast_math", "--use_fast_math", "-use-fast-math", "--use-fast-math"): o["fast"] = True
+        elif a in ("-G", "--device-debug"): o["debug_dev"] = True
+        elif a in ("--keep", "-keep", "-lineinfo", "--generate-line-info", "-extended-lambda", "--extended-lambda",
+                   "--expt-extended-lambda", "-expt-extended-lambda", "--expt-relaxed-constexpr",
+                   "-expt-relaxed-constexpr", "-Wno-deprecated-gpu-targets", "--Wno-deprecated-gpu-targets",
+                   "-forward-unknown-to-host-compiler", "--forward-unknown-to-host-compiler",
+                   "-forward-unknown-to-host-linker", "--forward-unknown-to-host-linker", "-res-usage",
+                   "--resource-usage", "--display-error-number", "-err-no", "--no-display-error-number",
+                   "-restrict", "--restrict", "-dryrun", "--dryrun", "-noprof", "-static-global-template-stub=true",
+                   "--static-global-template-stub=true", "-allow-unsupported-compiler",
+                   "--allow-unsupported-compiler", "-Wno-deprecated-declarations", "--Wno-deprecated-declarations",
+                   "-Wreorder", "--Wreorder", "-Wext-lambda-captures-this", "--Wext-lambda-captures-this"):
+            if a.endswith("deprecated-declarations"): o["common"].append("-Wno-deprecated-declarations")
+        elif a in ("-Werror",) and args[i + 1:i + 2] and not args[i + 1].startswith("-") and not is_input(args[i + 1]):
+            i += 1; o["common"].append("-Werror")
+        elif a.startswith(("-Werror=", "--Werror=")): o["common"].append("-Werror")
+        elif a in ("-w", "--disable-warnings"): o["common"].append("-w")
+        elif a in ("-g", "--debug"): o["host"].append("-g")
+        elif re.fullmatch(r"-O[0-3s]?|--optimize=?\d?", a): o["host"].append(a if a.startswith("-O") and len(a) <= 3 else "-O" + a[-1])
+        elif a in ("-I", "-D", "-U", "-isystem", "-include", "-idirafter", "-iquote", "--include-path",
+                   "--define-macro", "--undefine-macro", "--system-include", "--pre-include"):
+            i += 1; flag = {"--include-path": "-I", "--define-macro": "-D", "--undefine-macro": "-U",
+                            "--system-include": "-isystem", "--pre-include": "-include"}.get(a, a)
+            o["common"] += [flag, args[i]] if flag in ("-isystem", "-include", "-idirafter", "-iquote") else [flag + args[i]]
+        elif a.startswith("--system-include="): o["common"] += ["-isystem", a.split("=", 1)[1]]
+        elif a.startswith(("--include-path=", "--define-macro=", "--undefine-macro=")):
+            k, v = a.split("=", 1); o["common"].append({"--include-path": "-I", "--define-macro": "-D", "--undefine-macro": "-U"}[k] + v)
+        elif a.startswith(("-isystem=", "-include=")): k, v = a.split("=", 1); o["common"] += [k, v]
+        elif a.startswith(("-I", "-D", "-U")): o["common"].append(a)
+        elif a == "-L" or a == "-l": i += 1; o["link"].append(a + args[i])
+        elif a.startswith(("-L", "-l", "-Wl,", "-framework", "-F")): o["link"].append(a)
+        elif a in ("-rpath", "-install_name", "-framework"): o["link"] += [a, args[i + 1]]; i += 1
+        elif a.startswith("-"): o["common"].append(a); o["unknown"].append(a)   # to the host compiler and linker, as nvcc
+        else: o["inputs"].append((a, o["lang"]))
+        i += 1
+    if arch or codes: arch_targets(arch or "sm_80", codes, o["ptx"], o["cubin"])
+    if not o["ptx"] and not o["cubin"]: o["ptx"] |= DEFAULT[0]; o["cubin"] |= DEFAULT[1]
+    return o
+
+
+def split_x(v):
+    """-Xcompiler A,B or "A B": nvcc splits on commas outside quotes; CMake joins flags with spaces"""
+    out = []
+    for part in re.split(r",(?=(?:[^\"']*[\"'][^\"']*[\"'])*[^\"']*$)", v):
+        out += shlex.split(part)
+    return out
+
+
+def is_input(a):
+    return os.path.splitext(a)[1] in (".cu", ".c", ".cc", ".cpp", ".cxx", ".o", ".a", ".so", ".dylib")
+
+
+# --- compiling --------------------------------------------------------------------------------------------------
+
+def run(cmd, o, **kw):
+    if o["verbose"]: print("#$ " + shlex.join(cmd), file=sys.stderr)
+    r = subprocess.run(cmd, **kw)
+    if r.returncode: sys.exit(r.returncode)
+    return r
+
+
+def base_flags(o, cp, src):
+    tk = [f"--cuda-path={cp}", f"-I{cp}/include/cccl"] if cp else []   # no toolkit: the program declares what it uses
+    f = ["-fno-caret-diagnostics", "-Wno-unknown-cuda-version", "-x", "cuda"] + tk + [f"-I{SHIMS}", "-Xclang", "-target-sdk-version=12.8"]
+    if os.path.basename(src).startswith("CMakeCUDACompilerId"):   # CMake's compiler check: answer as nvcc
+        maj, mi, b = cuda_version(cp).split(".")[:3]
+        f += ["-D__NVCC__", f"-D__CUDACC_VER_MAJOR__={maj}", f"-D__CUDACC_VER_MINOR__={mi}", f"-D__CUDACC_VER_BUILD__={b}"]
+    return f + o["common"]
+
+
+def clang_arch(n):
+    return "sm_" + (n[:-1] if n.endswith("f") else n)   # "f" (family) code: the generation's base
+
+
+def ptx_cubin(o, cp, ptx, n, cubin):
+    """machine code from PTX: NVIDIA's nvJitLink (from the toolkit) in Jacket's lxrun"""
+    if not (cp and os.environ.get("JACKET_LXRUN") and os.environ.get("JACKET_ROOT")): return False
+    cmd = ["bash", f"{TOOLS}/ptx2cubin.sh", f"-arch={clang_arch(n)}", "-O3" if not o["debug_dev"] else "-O0", ptx, cubin]
+    if o["maxreg"]: cmd.insert(3, f"-maxrregcount={o['maxreg']}")
+    run(cmd, o, stdout=subprocess.DEVNULL, env={**os.environ, "CUDA_PATH": cp})
+    return True
+
+
+def pack(out, images):
+    """forward/images.h: several GPU images in one, each zlib-compressed"""
+    items = []
+    for n, kind, path in images:
+        data = open(path, "rb").read() + (b"\0" if kind == "ptx" else b"")
+        exact = n.endswith("a"); arch = int(n.rstrip("af"))
+        items.append((arch, 2 if kind == "ptx" else (1 if exact else 0), zlib.compress(data, 6), len(data)))
+    off = 16 + 32 * len(items); table = body = b""
+    for arch, kind, data, usize in items:
+        pad = (-off) % 16; body += b"\0" * pad; off += pad
+        table += struct.pack("<IIQQQ", arch, kind, off, len(data), usize); body += data; off += len(data)
+    open(out, "wb").write(b"JKIMAGES" + struct.pack("<II", len(items), 0) + table + body)
+
+
+def compile_cu(o, cp, src, obj, tmp):
+    b = f"{tmp}/{os.path.basename(src)}.{os.getpid()}"
+    flags = base_flags(o, cp, src)
+    dev = ["-O3"] if not o["debug_dev"] else ["-O0", "-g"]
+    if o["fast"]: dev += ["-fgpu-approx-transcendentals", "-fcuda-flush-denormals-to-zero"]
+    images = []
+    for n in sorted(o["ptx"] | o["cubin"], key=lambda s: (int(s.rstrip("af")), s)):
+        if o["verbose"]: print(f"#$ # GPU code: -arch compute_{n.rstrip('af')} -code sm_{n}", file=sys.stderr)
+        ptx = f"{b}.sm_{n}.ptx"
+        run([CXX] + flags + dev + o["dev"] + [f"--cuda-gpu-arch={clang_arch(n)}", "--cuda-device-only", "-include",
+            f"{SHIMS}/dev_shim.h", "-S", src, "-o", ptx], o)
+        if n in o["ptx"]: images.append((n, "ptx", ptx))
+        if n in o["cubin"]:
+            if ptx_cubin(o, cp, ptx, n, f"{b}.sm_{n}.cubin"): images.append((n, "cubin", f"{b}.sm_{n}.cubin"))
+            elif n not in o["ptx"]: images.append((n, "ptx", ptx))   # no lxrun: the driver compiles it at load
+    pack(f"{b}.gpu", images)
+    first = min(o["ptx"] | o["cubin"], key=lambda s: int(s.rstrip("af")))
+    run([CXX] + flags + o["host"] + o["xcompiler"] + o["dep"] + [f"--cuda-gpu-arch={clang_arch(first)}", "--cuda-host-only",
+        "-UNDEBUG", "-include", f"{SHIMS}/mac_shim.h", "-Xclang", "-fcuda-include-gpubinary", "-Xclang", f"{b}.gpu",
+        "-c", src, "-o", obj], o)
+
+
+def compile_host(o, src, obj, lang):
+    cc = CC if lang == "c" or src.endswith(".c") else CXX
+    run([cc] + o["common"] + o["host"] + o["xcompiler"] + o["dep"] + ["-c", src, "-o", obj], o)
+
+
+# --- linking ----------------------------------------------------------------------------------------------------
+
+def link(o, cp, v, objs, tmp):
+    out = o["out"] or "a.out"
+    want, rest = [], []
+    for a in o["link"] + objs:
+        lib = None
+        if a.startswith("-l"): lib = a[2:]
+        elif os.path.realpath(a).startswith(os.path.realpath(v) + "/lib/"):
+            lib = re.sub(r"^lib|\.(dylib|a|so.*)$", "", os.path.basename(a))
+        if lib in LIBS: want.append(lib)
+        elif lib in NOLINK: pass
+        else: rest.append(a)
+    if o["cudart"] != "none": want.append("cudart")
+    names = imports([a for a in objs if a.endswith((".o", ".a"))], want)
+    if names:
+        libs = ":".join(dict.fromkeys(soname(n, cp) for n in want if any(re.match(LIBS[n], x) for x in names)))
+        pat = "^(" + "|".join(dict.fromkeys(LIBS[n] for n in want)) + ")"
+        fo = f"{tmp}/{os.path.basename(out)}.{os.getpid()}-forward.o"
+        run(["bash", f"{FWD}/link.sh", fo, pat, libs] + [a for a in objs if a.endswith((".o", ".a"))], o,
+            stdout=subprocess.DEVNULL if not o["verbose"] else None)
+        rest += [fo, f"-L{SDK}/lib", "-ljacket-forward", f"-Wl,-rpath,{SDK}/lib"]
+    cmd = [CXX] + (["-dynamiclib"] if o["shared"] else []) + o["host"] + o["xcompiler"] + o["unknown"] + rest + ["-o", out]
+    run(cmd, o)
+
+
+def imports(files, want):
+    if not files or not want: return []
+    pat = re.compile("^(" + "|".join(LIBS[n] for n in want) + ")")
+    r = subprocess.run(["nm", "-u"] + files, capture_output=True, text=True)
+    return sorted({l.strip()[1:] for l in r.stdout.splitlines() if l.strip().startswith("_") and pat.match(l.strip()[1:])})
+
+
+# --- main -------------------------------------------------------------------------------------------------------
+
+def main():
+    o = parse(sys.argv[1:])
+    if o["version"]:
+        cp = cuda_path(); ver = cuda_version(cp); mm = ".".join(ver.split(".")[:2])
+        clang = subprocess.run([CXX, "--version"], capture_output=True, text=True).stdout.splitlines()[0]
+        print("nvcc: Jacket SDK Cuda compiler driver (jacket-cc, not NVIDIA's nvcc)\n"
+              f"Host and device compiler: {clang}\nNVIDIA toolkit: {cp}\n"
+              f"Cuda compilation tools, release {mm}, V{ver}")
+        return
+    cp = cuda_path(need=False); v = view(cp) if cp else None
+    if o["verbose"] and v:
+        for k, val in (("_HERE_", f"{SDK}/bin"), ("TOP", v), ("NVVMIR_LIBRARY_DIR", f"{v}/nvvm/libdevice"),
+                       ("PATH", f"{v}/bin:{SDK}/bin:{LLVM}:{os.environ.get('PATH', '')}"),
+                       ("INCLUDES", f'"-I{v}/include" "-I{v}/include/cccl"'), ("SYSTEM_INCLUDES", ""),
+                       ("LIBRARIES", f'  "-L{v}/lib/stubs" "-L{v}/lib"')):
+            print(f"#$ {k}={val}", file=sys.stderr)
+    if o["rdc"]: die("relocatable device code (-rdc/-dc) isn't supported yet")
+    srcs = [(s, l) for s, l in o["inputs"] if (l in ("cu", "cuda") or (l is None and s.endswith(".cu")))
+            or (l in ("c", "c++") or (l is None and s.endswith((".c", ".cc", ".cpp", ".cxx"))))]
+    others = [s for s, l in o["inputs"] if (s, l) not in srcs]
+    if not o["inputs"]: die("no input files", 1)
+    for s in others:
+        if s.endswith((".ptx", ".cubin", ".fatbin")): die(f"{s}: GPU image inputs aren't supported yet")
+        if not os.path.exists(s) and not s.startswith("-"): die(f"{s}: no such file")
+    tmp = o["keep"] or tempfile.mkdtemp(prefix="jacket-cc-")
+    os.makedirs(tmp, exist_ok=True)
+    try:
+        if o["mode"] == "dlink":   # no relocatable device code: an empty object
+            e = f"{tmp}/dlink.c"; open(e, "w").write("/* jacket-cc: nothing to device-link */\n")
+            run([CC, "-c", e, "-o", o["out"] or "a_dlink.o"], o); return
+        if o["mode"] in ("preprocess", "deps"):
+            for s, l in srcs:
+                cu = l in ("cu", "cuda") or (l is None and s.endswith(".cu"))
+                pre = base_flags(o, cp, s) + ["--cuda-host-only", "-include", f"{SHIMS}/mac_shim.h"] if cu else o["common"]
+                run([CXX if cu else CC] + pre + o["xcompiler"] + (o["dep"] if o["mode"] == "deps" else ["-E"]) + [s] +
+                    (["-o", o["out"]] if o["out"] else []), o)
+            return
+        objs = []
+        for s, l in srcs:
+            obj = o["out"] if o["mode"] == "compile" and o["out"] and len(srcs) == 1 else \
+                (os.path.splitext(os.path.basename(s))[0] + ".o" if o["mode"] == "compile" else f"{tmp}/{os.path.basename(s)}.o")
+            if l in ("cu", "cuda") or (l is None and s.endswith(".cu")): compile_cu(o, cp, s, obj, tmp)
+            else: compile_host(o, s, obj, l)
+            objs.append(obj)
+        if o["mode"] == "compile": return
+        if o["lib"]:
+            run(["ar", "rcs", o["out"] or "a.a"] + objs + [x for x in others if x.endswith(".o")], o); return
+        if o["verbose"]:   # the host link step as nvcc reports it (CMake reads its libraries and launcher)
+            print(f'#$ {shlex.quote(ME)} {" ".join(shlex.quote(x) for x in objs + others)} "-L{v}/lib/stubs" "-L{v}/lib" '
+                  f'-lcudart -o "{o["out"] or "a.out"}"', file=sys.stderr)
+        if not cp: die("linking needs CUDA_PATH (NVIDIA's library names); or link with forward/link.sh")
+        link(o, cp, v, objs + others, tmp)
+    finally:
+        if not o["keep"]: shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -5,8 +5,11 @@
  * lxrun starts the Linux helper (host.c), which loads the libraries. Each Mac thread then gets a Linux thread that
  * makes its calls.
  *
- * Environment: JACKET_ROOT (the Linux root), JACKET_LIBS (the libraries to load, separated by ':'; default set
- * when built), JACKET_LXRUN (lxrun; default: next to this library), JACKET_FIRMWARE (the card's firmware),
+ * One copy per process (libjacket-forward.dylib): each program or library that calls NVIDIA's has a table of its
+ * own (table.h, linked into it), passed with every call; its libraries load the first time it's used.
+ *
+ * Environment: JACKET_ROOT (the Linux root), JACKET_LIBS (more libraries to load at start, separated by ':'),
+ * JACKET_LXRUN (lxrun; default: next to this library), JACKET_FIRMWARE (the card's firmware),
  * JACKET_TRACE (print each call and its result). */
 #include <dlfcn.h>
 #include <pthread.h>
@@ -21,18 +24,16 @@
 #include <os/os_sync_wait_on_address.h>
 #include "split.h"
 #include "images.h"
+#include "table.h"
 #include <zlib.h>
 
-#ifndef LX_DEFAULT_LIBS
-#define LX_DEFAULT_LIBS "libcuda.so.1"
-#endif
-extern const char *const lx_names[]; extern const int lx_nnames;
 extern char **environ;
 
 static struct lxboot *lb;
 static pthread_mutex_t slot0_lk = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
-static uint64_t *fns;
+static pthread_mutex_t load_lk = PTHREAD_MUTEX_INITIALIZER;
+static const char *first_libs;   /* the first table's libraries: loaded as lxrun starts */
 static __thread struct lxslot *mine;
 static mach_port_t svc, lx_port; static pid_t lx_pid;
 
@@ -158,7 +159,8 @@ static void *service(void *u) {
 static void boot(void) {
     const char *root = getenv("JACKET_ROOT"), *libs = getenv("JACKET_LIBS"), *lx = getenv("JACKET_LXRUN");
     if (!root) { fprintf(stderr, "Jacket: JACKET_ROOT must name the Linux root\n"); return; }
-    if (!libs) libs = LX_DEFAULT_LIBS;
+    char all[4096]; snprintf(all, sizeof all, "%s%s%s", libs ? libs : "", libs && *first_libs ? ":" : "", first_libs);
+    libs = all;
     char here[1100] = "", lxp[1100];
     { Dl_info di; if (dladdr((void *)boot, &di) && di.dli_fname) { snprintf(here, sizeof here, "%s", di.dli_fname); char *sl = strrchr(here, '/'); if (sl) *sl = 0; } }
     if (!lx) { snprintf(lxp, sizeof lxp, "%s/lxrun", here); lx = lxp; }
@@ -206,7 +208,6 @@ static void boot(void) {
         int st; if (kr == MACH_RCV_TIMED_OUT && waitpid(pid, &st, WNOHANG) == pid) { fprintf(stderr, "Jacket: the Linux side did not start\n"); return; }
     }
     lb = (struct lxboot *)m.addr;
-    fns = calloc(lx_nnames, sizeof *fns);
     lx_port = lxp_port; lx_pid = pid; atexit(stop);
 }
 
@@ -252,18 +253,35 @@ static void pick_image(struct lxcall *c) {
     if (getenv("JACKET_TRACE")) fprintf(stderr, "Jacket: GPU code for %d.%d: %s %u\n", arch / 10, arch % 10, im->e[best].kind == JK_PTX ? "PTX" : "machine code", im->e[best].arch);
     c->x[0] = (uint64_t)n;
 }
-__attribute__((visibility("hidden"))) void lx_fwd_call(struct lxcall *c, int idx) {
-    pthread_once(&once, boot);
+/* a table's libraries, loaded in lxrun once (lxrun starts with the first table's) */
+static void load(struct jk_table *t) {
+    pthread_mutex_lock(&load_lk);
+    if (!t->loaded) {
+        if (!mine) mine = (struct lxslot *)call0(lb->r.new_worker, 0, 0);
+        char *l = strdup(t->libs);
+        for (char *s = strtok(l, ":"); s; s = strtok(NULL, ":"))
+            if (!call0(lb->r.dlopen, (uint64_t)s, 0x102 /* RTLD_NOW | RTLD_GLOBAL */)) fprintf(stderr, "Jacket: can't load %s\n", s);
+        free(l);
+        t->reg = -1; for (int i = 0; i < t->n; i++) if (!strcmp(t->names[i], "__cudaRegisterFatBinary")) t->reg = i;
+        __atomic_store_n(&t->loaded, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&load_lk);
+}
+static void boot_first(void) { boot(); }
+__attribute__((visibility("default"))) void jk_fwd_call(struct lxcall *c, int idx, struct jk_table *t) {
+    if (!first_libs) __atomic_store_n(&first_libs, t->libs, __ATOMIC_RELEASE);
+    pthread_once(&once, boot_first);
     if (!lb) { c->x[0] = 999; return; }   /* the error code both CUDA APIs use for "unknown" */
-    uint64_t fn = __atomic_load_n(&fns[idx], __ATOMIC_ACQUIRE);
+    if (!__atomic_load_n(&t->loaded, __ATOMIC_ACQUIRE)) load(t);
+    const char *const *lx_names = t->names;
+    uint64_t fn = __atomic_load_n(&t->fns[idx], __ATOMIC_ACQUIRE);
     if (!fn) {
         fn = call0(lb->r.dlsym, 0 /* RTLD_DEFAULT */, (uint64_t)lx_names[idx]);
         if (!fn) { fprintf(stderr, "Jacket: %s is not in the loaded libraries\n", lx_names[idx]); c->x[0] = 999; return; }
-        __atomic_store_n(&fns[idx], fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->fns[idx], fn, __ATOMIC_RELEASE);
     }
     if (!mine) mine = (struct lxslot *)call0(lb->r.new_worker, 0, 0);
-    static int reg = -2; if (reg == -2) { reg = -1; for (int i = 0; i < lx_nnames; i++) if (!strcmp(lx_names[i], "__cudaRegisterFatBinary")) reg = i; }
-    if (idx == reg) pick_image(c);
+    if (idx == t->reg) pick_image(c);
     c->fn = fn;
     static int trace = -1; if (trace < 0) trace = getenv("JACKET_TRACE") != NULL;
     if (trace) fprintf(stderr, "Jacket: %s(%llx, %llx, %llx)\n", lx_names[idx], (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2]);

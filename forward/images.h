@@ -1,4 +1,4 @@
-/* images.h: several GPU images in one, the SDK's own format (built by tools/pack-images.py, embedded by clang where
+/* images.h: several GPU images in one, the SDK's own format (built by bin/jacket-cc, embedded by clang where
    it would put one image). The forwarder's __cudaRegisterFatBinary hands NVIDIA's runtime the one for the card:
    machine code for its exact architecture ("a" variants run only there), else for its generation (same major,
    lower or equal minor), else PTX of the highest architecture at or below it, which the driver compiles. Images are
