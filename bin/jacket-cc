@@ -37,6 +37,7 @@ LIBS = {
     "cublas_static": r"cublas", "cublasLt_static": r"cublas", "cufft": r"cufft", "cufftw": r"fftw", "curand": r"curand",
     "cusolver": r"cusolver", "cusparse": r"cusparse", "nvrtc": r"nvrtc", "nvJitLink": r"nvJitLink",
     "nvidia-ml": r"nvml", "cupti": r"cupti", "nvToolsExt": r"nvtx",
+    "cudnn": r"cudnn", "cusparseLt": r"cusparseLt", "cudss": r"cudss", "nccl": r"p?nccl",
 }
 NOLINK = {"cudadevrt", "culibos", "rt", "pthread", "dl"}   # nothing to forward: device runtime, Linux system libraries
 SONAME = {"cuda": "libcuda.so.1", "nvidia-ml": "libnvidia-ml.so.1"}   # the driver's own, not in the toolkit
