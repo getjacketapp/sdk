@@ -37,6 +37,39 @@ static pthread_mutex_t slot0_lk = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t load_lk = PTHREAD_MUTEX_INITIALIZER;
 static const char *first_libs;   /* the first table's libraries: loaded as lxrun starts */
+static const struct jk_table *first_table;
+#include <dirent.h>
+/* NVIDIA's libraries that pip installed with a Python package (nvidia-cublas, nvidia-cudnn-cu13, ...) are in the
+   same environment's site-packages/nvidia/<package>/lib, as on Linux. For a table in a library inside site-packages:
+   those folders, ':'-separated, in out (empty if none). The Linux side reads them where they are (lxrun passes
+   /Users and /private paths through to the Mac's files). */
+static void nv_dirs(const void *in, char *out, size_t cap) {
+    out[0] = 0; Dl_info di; if (!dladdr(in, &di) || !di.dli_fname) return;
+    const char *f = di.dli_fname, *p = strstr(f, "/site-packages/"); if (!p) p = strstr(f, "/dist-packages/");
+    if (!p) return;
+    char base[1200]; snprintf(base, sizeof base, "%.*s/nvidia", (int)(p - f + 14), f);
+    DIR *d = opendir(base); if (!d) return;
+    size_t n = 0; struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char lib[1500]; snprintf(lib, sizeof lib, "%s/%s/lib", base, e->d_name);
+        if (access(lib, F_OK)) continue;
+        int w = snprintf(out + n, cap - n, "%s%s", n ? ":" : "", lib);
+        if (w < 0 || (size_t)w >= cap - n) { out[n] = 0; break; }
+        n += (size_t)w;
+    }
+    closedir(d);
+}
+/* a library's name as the Linux side should open it: its path in one of dirs if it's there, else the name (Jacket's
+   own Linux root then) */
+static void resolve(const char *name, const char *dirs, char *out, size_t cap) {
+    char *l = strdup(dirs), *sv = NULL;   /* strtok_r: load() walks its list with one too */
+    for (char *t = strtok_r(l, ":", &sv); t; t = strtok_r(NULL, ":", &sv)) {
+        snprintf(out, cap, "%s/%s", t, name);
+        if (!access(out, F_OK)) { free(l); return; }
+    }
+    free(l); snprintf(out, cap, "%s", name);
+}
 /* this thread's slot; one per depth: a callback (lxcb) that calls into Linux again can't use the slot whose call is
    waiting for it */
 #define JK_DEPTH 8
@@ -209,12 +242,19 @@ static void boot(void) {
     argv[k++] = (char *)lx; argv[k++] = ld; argv[k++] = "/usr/local/bin/jacket-host";
     for (char *t = strtok(l, ":"); t; t = strtok(NULL, ":")) argv[k++] = t;
     int ne = 0; while (environ[ne]) ne++;
-    char **envp = calloc(ne + 5, sizeof *envp); int ei = 0;
+    char **envp = calloc(ne + 6, sizeof *envp); int ei = 0;
     for (int i = 0; i < ne; i++) envp[ei++] = environ[i];
     envp[ei++] = "LXRUN_CLIENT=1";
     char rootv[4200]; snprintf(rootv, sizeof rootv, "LXRUN_ROOT=%s", root); if (!getenv("LXRUN_ROOT")) envp[ei++] = rootv;
     char vd[1200]; snprintf(vd, sizeof vd, "LXRUN_VDSO=%s/vdso.so", here); if (!getenv("LXRUN_VDSO")) envp[ei++] = vd;
     char fw[1200]; snprintf(fw, sizeof fw, "JACKET_FIRMWARE=%s/firmware", here); if (!getenv("JACKET_FIRMWARE")) envp[ei++] = fw;
+    /* NVIDIA's pip-installed libraries beside the first library that called (nv_dirs): the Linux side's library
+       path, so they find each other as on Linux */
+    static char ldp[8400]; char nvd[8192]; nv_dirs(first_table, nvd, sizeof nvd);
+    if (*nvd) { const char *old = getenv("LX_LD_LIBRARY_PATH"); snprintf(ldp, sizeof ldp, "LX_LD_LIBRARY_PATH=%s%s%s", nvd, old ? ":" : "", old ? old : "");
+        for (int i = 0; i < ei; i++) if (!strncmp(envp[i], "LX_LD_LIBRARY_PATH=", 19)) envp[i] = ldp;
+        if (!old) envp[ei++] = ldp;
+        if (getenv("JACKET_TRACE")) fprintf(stderr, "Jacket: NVIDIA's libraries from %s\n", nvd); }
 
     mach_port_t self = mach_task_self(), rp, lxp_port;
     mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &rp); mach_port_insert_right(self, rp, rp, MACH_MSG_TYPE_MAKE_SEND);
@@ -299,9 +339,12 @@ static void load(struct jk_table *t) {
     pthread_mutex_lock(&load_lk);
     if (!t->loaded) {
         if (!mine) mine = (struct lxslot *)call0(lb->r.new_worker, 0, 0);
-        char *l = strdup(t->libs);
-        for (char *s = strtok(l, ":"); s; s = strtok(NULL, ":"))
-            if (!call0(lb->r.dlopen, (uint64_t)s, 0x102 /* RTLD_NOW | RTLD_GLOBAL */)) fprintf(stderr, "Jacket: can't load %s\n", s);
+        char *l = strdup(t->libs), dirs[8192], path[1600]; nv_dirs(t, dirs, sizeof dirs);
+        char *sv = NULL;
+        for (char *s = strtok_r(l, ":", &sv); s; s = strtok_r(NULL, ":", &sv)) {
+            resolve(s, dirs, path, sizeof path);
+            if (!call0(lb->r.dlopen, (uint64_t)path, 0x102 /* RTLD_NOW | RTLD_GLOBAL */)) fprintf(stderr, "Jacket: can't load %s\n", path);
+        }
         free(l);
         t->reg = -1; for (int i = 0; i < t->n; i++) if (!strcmp(t->names[i], "__cudaRegisterFatBinary")) t->reg = i;
         __atomic_store_n(&t->loaded, 1, __ATOMIC_RELEASE);
@@ -349,7 +392,7 @@ __attribute__((visibility("default"))) void jk_fwd_call(struct lxcall *c, int id
         static int said; if (!said++) fprintf(stderr, "Jacket: a library here was built with a newer Jacket SDK (table %s %u); update Jacket\n", t->magic == JK_TABLE_MAGIC ? "version" : "format", t->magic == JK_TABLE_MAGIC ? t->version : 0);
         c->x[0] = 999; return;   /* "unknown" in both CUDA APIs */
     }
-    if (!first_libs) __atomic_store_n(&first_libs, t->libs, __ATOMIC_RELEASE);
+    if (!first_libs) { first_table = t; __atomic_store_n(&first_libs, t->libs, __ATOMIC_RELEASE); }
     pthread_once(&once, boot_first);
     if (!lb) { c->x[0] = 999; return; }   /* the error code both CUDA APIs use for "unknown" */
     if (!__atomic_load_n(&t->loaded, __ATOMIC_ACQUIRE)) load(t);
