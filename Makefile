@@ -16,7 +16,7 @@ $(OUT)/%.o: examples/%.c include/cudadrv.h
 	clang -O2 -Wall -Iinclude -c $< -o $@
 
 # one forwarding libcuda for both Driver API examples: the names they import
-$(OUT)/libcuda.dylib: $(OUT)/driver_add.o $(OUT)/call_cost.o forward/*
+$(OUT)/libcuda.dylib: $(OUT)/driver_add.o $(OUT)/call_cost.o forward/* Makefile
 	bash forward/link.sh $@ '^cu' libcuda.so.1 $(OUT)/driver_add.o $(OUT)/call_cost.o
 
 $(OUT)/driver_add $(OUT)/call_cost: $(OUT)/%: $(OUT)/%.o $(OUT)/libcuda.dylib
@@ -28,8 +28,8 @@ $(OUT)/runtime_add.o: examples/runtime_add.cu examples/cuda_test.h include/cudar
 	"$(LLVM)/clang++" $(CUFLAGS) --cuda-host-only -Xclang -fcuda-include-gpubinary -Xclang $(OUT)/runtime_add.ptx -c $< -o $@
 
 # the Runtime API and the compiler's hooks (__cudaRegisterFatBinary, ...) both come from NVIDIA's libcudart
-$(OUT)/libcudart.dylib: $(OUT)/runtime_add.o forward/*
-	bash forward/link.sh $@ '^_*cuda' libcudart.so $(OUT)/runtime_add.o
+$(OUT)/libcudart.dylib: $(OUT)/runtime_add.o forward/* Makefile
+	bash forward/link.sh $@ '^_*cuda' libcudart.so.13 $(OUT)/runtime_add.o
 
 $(OUT)/runtime_add: $(OUT)/runtime_add.o $(OUT)/libcudart.dylib
 	"$(LLVM)/clang++" $< -o $@ -L$(OUT) -lcudart -Wl,-rpath,@executable_path
