@@ -14,11 +14,18 @@ struct lxcall {
     uint64_t nstack;                    /* 208: stack words to pass (even) */
     uint64_t stack[LXCALL_STACK];       /* 216 */
 };
+/* a call the other way: NVIDIA's code calling a function of the Mac program (a callback). lxrun fills c with the
+   Linux thread's registers and bumps req; the program makes the call and sets done = req, the result in c. */
+struct lxcb {
+    volatile uint32_t req, done, pad[2];
+    struct lxcall c;
+};
 /* one per Mac thread that calls in, served by one Linux thread */
 struct lxslot {
     volatile uint32_t req, resp;        /* the caller bumps req; the server sets resp = req when the call is done */
-    volatile uint32_t started, pad;
+    volatile uint32_t started, bell;    /* bell: bumped (and woken) when resp or cb.req changes; the caller waits on it */
     struct lxcall c;
+    struct lxcb cb;                     /* a callback made while this slot's call runs: the caller's thread makes it */
 };
 /* what the helper hands lxrun when it is ready */
 struct lxready {

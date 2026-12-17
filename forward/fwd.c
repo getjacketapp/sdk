@@ -12,6 +12,7 @@
  * JACKET_LXRUN (lxrun; default: next to this library), JACKET_FIRMWARE (the card's firmware),
  * JACKET_TRACE (print each call and its result). */
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -34,7 +35,11 @@ static pthread_mutex_t slot0_lk = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t load_lk = PTHREAD_MUTEX_INITIALIZER;
 static const char *first_libs;   /* the first table's libraries: loaded as lxrun starts */
-static __thread struct lxslot *mine;
+/* this thread's slot; one per depth: a callback (lxcb) that calls into Linux again can't use the slot whose call is
+   waiting for it */
+#define JK_DEPTH 8
+static __thread struct lxslot *mines[JK_DEPTH]; static __thread int depth;
+#define mine mines[depth]
 static mach_port_t svc, lx_port; static pid_t lx_pid;
 
 /* at exit: drop our right to lxrun's port (lxrun stops when none is left) and wait until it has stopped the card,
@@ -66,16 +71,40 @@ static void post(struct lxslot *s, struct lxcall *c) {
     __atomic_store_n(&s->req, s->req + 1, __ATOMIC_RELEASE);
     os_sync_wake_by_address_any((void *)&s->req, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
 }
+/* a callback: NVIDIA's code calling a function of this program (split.h). Made here with the Linux thread's
+   registers; calls it makes into Linux go on a slot of the next depth. */
+void jk_mac_invoke(struct lxcall *c);
+static void callback(struct lxcb *b) {
+    uint32_t q = __atomic_load_n(&b->req, __ATOMIC_ACQUIRE);
+    if (depth + 1 >= JK_DEPTH) { fprintf(stderr, "Jacket: callbacks nested too deep\n"); abort(); }
+    depth++; jk_mac_invoke(&b->c); depth--;
+    __atomic_store_n(&b->done, q, __ATOMIC_RELEASE);
+    os_sync_wake_by_address_all((void *)&b->done, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+}
+static void *callback_thread(void *b) { callback(b); return NULL; }
+/* lxrun has ended (it crashed, or was killed): the card's side of every call is gone, so this program can't go on */
+static void lx_gone(void) {
+    int st; if (!lx_pid || waitpid(lx_pid, &st, WNOHANG) != lx_pid) return;
+    fprintf(stderr, "Jacket: the GPU side (lxrun) stopped (%s %d); this program can't go on\n",
+            WIFSIGNALED(st) ? "signal" : "exit", WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
+    _exit(70);
+}
 static void run(struct lxslot *s, struct lxcall *c) {
     s->c = *c;
     uint32_t q = s->req + 1;
     __atomic_store_n(&s->req, q, __ATOMIC_RELEASE);
     os_sync_wake_by_address_any((void *)&s->req, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
     for (;;) {
-        uint32_t r = __atomic_load_n(&s->resp, __ATOMIC_ACQUIRE);
-        for (int i = 0; i < 20000 && r != q; i++) r = __atomic_load_n(&s->resp, __ATOMIC_ACQUIRE);
+        uint32_t bell = __atomic_load_n(&s->bell, __ATOMIC_ACQUIRE), r = 0; int cb = 0;
+        for (int i = 0; i < 20000; i++) {
+            r = __atomic_load_n(&s->resp, __ATOMIC_ACQUIRE);
+            cb = __atomic_load_n(&s->cb.req, __ATOMIC_ACQUIRE) != s->cb.done;
+            if (r == q || cb) break;
+        }
         if (r == q) break;
-        os_sync_wait_on_address((void *)&s->resp, r, 4, OS_SYNC_WAIT_ON_ADDRESS_SHARED);
+        if (cb) { callback(&s->cb); continue; }
+        if (os_sync_wait_on_address_with_timeout((void *)&s->bell, bell, 4, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                                                 OS_CLOCK_MACH_ABSOLUTE_TIME, 2000000000ull) < 0 && errno == ETIMEDOUT) lx_gone();
     }
     *c = s->c;
 }
@@ -126,6 +155,12 @@ static void *service(void *u) {
             }
             sp_send(m.p.name, SP_FAULT_REPLY, MACH_PORT_NULL, MACH_MSG_TYPE_COPY_SEND, 0, 0, n, 0);
             mach_port_deallocate(self, m.p.name);
+            continue;
+        }
+        if (m.kind == SP_CALL) {   /* a callback from a Linux thread that isn't making a call of this program's */
+            pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&t, &at, callback_thread, (void *)m.addr)) callback((struct lxcb *)m.addr);
+            pthread_attr_destroy(&at); mach_port_deallocate(self, m.p.name);
             continue;
         }
         if (m.kind != SP_FAULT) continue;
@@ -271,20 +306,14 @@ static void boot_first(void) { boot(); }
 
 /* Function pointers handed out by name (cuGetProcAddress*, cudaGetDriverEntryPoint*; PyTorch calls most of the
    driver this way) are Linux addresses, which the Mac can't run: each becomes a stub of the dynamic table below
-   instead, one of a fixed pool in fwd.S. Functions that take a Mac function for NVIDIA's code to call back (log
-   callbacks, host functions on streams, ...) can't work yet: they answer 801, "not supported" in both APIs,
-   instead of failing later inside lxrun. A function's kind sits in the two low bits of its address in fns (arm64
-   code is 4-byte aligned): 1 hands out pointers, 2 takes a callback. */
-enum { K_PLAIN, K_GETPROC, K_CALLBACK };
+   instead, one of a fixed pool in fwd.S. (Functions that take a Mac function for NVIDIA's code to call back need
+   nothing here: the call comes back as a callback, split.h.) A function's kind sits in the two low bits of its
+   address in fns (arm64 code is 4-byte aligned): 1 hands out pointers. */
+enum { K_PLAIN, K_GETPROC };
 static int kind_of(const char *n) {
     static const char *const getproc[] = { "cuGetProcAddress", "cudaGetDriverEntryPoint" };
-    static const char *const callback[] = { "cuLogsRegisterCallback", "cuStreamAddCallback", "cudaStreamAddCallback",
-        "cuLaunchHostFunc", "cudaLaunchHostFunc", "cuUserObjectCreate", "cudaUserObjectCreate", "cuGraphAddHostNode",
-        "cudaGraphAddHostNode", "cuGraphHostNodeSetParams", "cudaGraphHostNodeSetParams", "cuGraphExecHostNodeSetParams",
-        "cudaGraphExecHostNodeSetParams", "cuMemAllocFromPoolAsync_callback" };
     if (n[0] != 'c' || n[1] != 'u') return K_PLAIN;
     for (unsigned i = 0; i < sizeof getproc / sizeof *getproc; i++) if (!strncmp(n, getproc[i], strlen(getproc[i]))) return K_GETPROC;
-    for (unsigned i = 0; i < sizeof callback / sizeof *callback; i++) if (!strncmp(n, callback[i], strlen(callback[i]))) return K_CALLBACK;
     return K_PLAIN;
 }
 #define JK_DYN 4096   /* the stubs in fwd.S */
@@ -323,7 +352,6 @@ __attribute__((visibility("default"))) void jk_fwd_call(struct lxcall *c, int id
         __atomic_store_n(&t->fns[idx], fn, __ATOMIC_RELEASE);
     }
     int kind = (int)(fn & 3); fn &= ~3ull;
-    if (kind == K_CALLBACK) { c->x[0] = 801; return; }
     uint64_t sym = c->x[0], out = c->x[1];   /* K_GETPROC: (name, void **out, ...) */
     if (!mine) mine = (struct lxslot *)call0(lb->r.new_worker, 0, 0);
     if (idx == t->reg) pick_image(c);

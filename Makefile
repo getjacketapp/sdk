@@ -12,7 +12,7 @@ export LLVM
 FWD = -Llib -ljacket-forward -Wl,-rpath,$(CURDIR)/lib
 
 .PHONY: all clean
-all: $(OUT)/driver_add $(OUT)/call_cost $(OUT)/runtime_add
+all: $(OUT)/driver_add $(OUT)/call_cost $(OUT)/runtime_add $(OUT)/host_callback
 
 $(OUT)/%.o: examples/%.c include/cudadrv.h
 	@mkdir -p $(OUT)
@@ -34,6 +34,16 @@ $(OUT)/runtime_add-fwd.o: $(OUT)/runtime_add.o forward/* Makefile
 	bash forward/link.sh $@ '^_*cuda' libcudart.so.13 $<
 
 $(OUT)/runtime_add: $(OUT)/runtime_add.o $(OUT)/runtime_add-fwd.o
+	"$(LLVM)/clang++" $^ -o $@ $(FWD)
+
+$(OUT)/host_callback.o: examples/host_callback.cu examples/cuda_test.h include/cudart.h bin/jacket-cc
+	@mkdir -p $(OUT)
+	bin/jacket-cc -nocudainc -nocudalib -O2 -Iinclude -Iexamples -c $< -o $@
+
+$(OUT)/host_callback-fwd.o: $(OUT)/host_callback.o forward/* Makefile
+	bash forward/link.sh $@ '^_*cuda' libcudart.so.13 $<
+
+$(OUT)/host_callback: $(OUT)/host_callback.o $(OUT)/host_callback-fwd.o
 	"$(LLVM)/clang++" $^ -o $@ $(FWD)
 
 clean:

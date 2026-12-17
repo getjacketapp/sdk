@@ -15,6 +15,10 @@
  *   puts fresh shared memory back the same way.
  * - Calls go through slots inside the region, woken with shared futexes.
  *
+ * - Calls the other way (NVIDIA's code calling a function of the program: callbacks) are never run in lxrun: the
+ *   jump into the program's code stops the Linux thread, and the program makes the call with its registers
+ *   (struct lxcb): on the thread whose call led there (its slot's cb), else on a thread of its own (SP_CALL).
+ *
  * Start: the program spawns lxrun with its bootstrap port set to a port of the program's; lxrun says HELLO there
  * with a port of its own, gets the real bootstrap port back, then REGION (until one fits both), then SERVICE (the
  * port FAULTs go to). When the Linux side is ready, lxrun sends READY with the address of a struct lxboot. lxrun
@@ -26,7 +30,8 @@
 #include <stdint.h>
 #include "lxcall.h"
 
-enum { SP_HELLO = 1, SP_BOOTSTRAP, SP_REGION, SP_REGION_OK, SP_SERVICE, SP_READY, SP_FAULT, SP_FAULT_REPLY, SP_CLAIM, SP_MAPS, SP_SHARE };
+enum { SP_HELLO = 1, SP_BOOTSTRAP, SP_REGION, SP_REGION_OK, SP_SERVICE, SP_READY, SP_FAULT, SP_FAULT_REPLY, SP_CLAIM, SP_MAPS, SP_SHARE,
+       SP_CALL };   /* SP_CALL: addr = a struct lxcb (lxcall.h) whose call the program makes on a thread of its own */
 #define SP_REGION_SIZE (256ull << 30)   /* 256 GB of address space; only what is used costs memory. Placed below
                                            512 GB (SP_REGION_HINT): NVIDIA's library lays its unified addresses out
                                            there, and failed with the region at 16 TB (2026-12-17) */

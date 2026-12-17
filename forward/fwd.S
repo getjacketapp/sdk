@@ -58,3 +58,41 @@ Ljk_dyn_common:
     adrp x10, _jk_dyn_table@PAGE
     add x10, x10, _jk_dyn_table@PAGEOFF
     b _jk_fwd_common
+
+// jk_mac_invoke: a callback (lxcall.h struct lxcb): call c->fn with the Linux thread's registers and stack words,
+// store the result (x0, x1, q0-q3) back. As the Linux helper's lx_invoke; x19 keeps the call across it.
+    .globl _jk_mac_invoke
+    .p2align 2
+_jk_mac_invoke:
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    str x19, [sp, #16]
+    mov x19, x0
+    ldr x9, [x19, #208]             // nstack (even)
+    sub sp, sp, x9, lsl #3
+    mov x10, #0
+1:  cmp x10, x9
+    b.ge 2f
+    add x11, x19, #216
+    ldr x12, [x11, x10, lsl #3]
+    str x12, [sp, x10, lsl #3]
+    add x10, x10, #1
+    b 1b
+2:  ldp q0, q1, [x19, #80]
+    ldp q2, q3, [x19, #112]
+    ldp q4, q5, [x19, #144]
+    ldp q6, q7, [x19, #176]
+    ldp x0, x1, [x19, #8]
+    ldp x2, x3, [x19, #24]
+    ldp x4, x5, [x19, #40]
+    ldp x6, x7, [x19, #56]
+    ldr x8, [x19, #72]
+    ldr x16, [x19, #0]
+    blr x16
+    stp x0, x1, [x19, #8]
+    stp q0, q1, [x19, #80]
+    stp q2, q3, [x19, #112]
+    mov sp, x29
+    ldr x19, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
