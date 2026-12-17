@@ -300,6 +300,10 @@ def compile_cu(o, cp, src, obj, tmp):
     b = f"{tmp}/{os.path.basename(src)}.{os.getpid()}"
     flags = base_flags(o, cp, src)
     dev = ["-O3"] if not o["debug_dev"] else ["-O0", "-g"]
+    # names as the Mac side mangles them: for a Darwin target clang leaves C++20 requires-clauses out of mangled
+    # names (mangling version 17), for the GPU target it puts them in; the runtime finds a kernel by the name the
+    # host registers, so a constrained kernel (CCCL's) would be "not found" at launch
+    dev += ["-fclang-abi-compat=17"]
     if o["fast"]: dev += ["-fgpu-approx-transcendentals", "-fcuda-flush-denormals-to-zero"]
     images = []
     for n in sorted(o["ptx"] | o["cubin"], key=lambda s: (int(s.rstrip("af")), s)):
@@ -316,14 +320,123 @@ def compile_cu(o, cp, src, obj, tmp):
             elif n not in o["ptx"]: images.append((n, "ptx", ptx))   # no lxrun: the driver compiles it at load
     pack(f"{b}.gpu", images)
     first = min(o["ptx"] | o["cubin"], key=lambda s: int(s.rstrip("af")))
-    run([CXX] + flags + o["host"] + o["xcompiler"] + o["dep"] + [f"--cuda-gpu-arch={clang_arch(first)}", "--cuda-host-only",
+    cmd = [CXX] + flags + o["host"] + o["xcompiler"] + o["dep"] + [f"--cuda-gpu-arch={clang_arch(first)}", "--cuda-host-only",
         "-UNDEBUG", "-include", f"{SHIMS}/mac_shim.h", "-Xclang", "-fcuda-include-gpubinary", "-Xclang", f"{b}.gpu",
-        "-c", src, "-o", obj], o)
+        "-c", src, "-o", obj]
+    run(cmd, o)
+    kernel_names(images, obj, src)
+    linux_calls(cmd, obj, tmp, o["verbose"])
+
+
+def kernel_names(images, obj, src):
+    """every kernel the host side registers (its name as a C string, "_Z..."; symbols are "__Z...") must be in the
+    GPU code under the same name; the GPU code may hold more (instantiations only it needed)"""
+    ptx = next((p for n, k, p in images if k == "ptx"), None) or next((p[:-6] + ".ptx" for n, k, p in images), None)
+    if not ptx or not os.path.isfile(ptx): return
+    ents = set(re.findall(r"\.entry (\S+?)\(", open(ptx).read()))
+    if not ents: return
+    regs = {x for x in subprocess.run(["strings", "-a", "-n", "8", obj], capture_output=True, text=True).stdout.split()
+            if x.startswith("_Z")}
+    miss = sorted(regs - ents)
+    if miss:
+        print(f"jacket-cc: warning: {src}: {len(miss)} kernels registered under a name the GPU code doesn't have "
+              f"(launching them fails with \"symbol not found\"), e.g. {miss[0][:160]}", file=sys.stderr)
 
 
 def compile_host(o, src, obj, lang):
     cc = CC if lang == "c" or src.endswith(".c") else CXX
-    run([cc] + o["common"] + o["host"] + o["xcompiler"] + o["dep"] + ["-c", src, "-o", obj], o)
+    cmd = [cc] + o["common"] + o["host"] + o["xcompiler"] + o["dep"] + ["-c", src, "-o", obj]
+    run(cmd, o)
+    with tempfile.TemporaryDirectory(prefix="jacket-cc-") as tmp: linux_calls(cmd, obj, tmp, o["verbose"])
+
+
+# --- calls into NVIDIA's libraries: Linux's argument layout -------------------------------------------------------
+# Past the registers, macOS packs arguments on the stack by their size (two ints share 8 bytes); Linux gives each
+# 8 bytes, and that is how NVIDIA's libraries read them. The stubs pass the stack on untouched, so the call itself
+# is compiled with Linux's layout: in the file's LLVM IR, the declarations of NVIDIA's functions that can reach the
+# stack, and the calls to them, get LLVM's `win64cc`, which on arm64 lays non-variadic arguments out as Linux
+# (AAPCS64) does. Known by name, as at link time; nothing is taken from NVIDIA's headers. Not covered: calls
+# through a function pointer.
+
+NVNAME = "(?:" + "|".join(dict.fromkeys(LIBS.values())) + r")\w*"
+LINKAGE = "(?:extern_weak|hidden|protected|default|dllimport|dllexport|dso_local|dso_preemptable)"
+FMF = "(?:nnan|ninf|nsz|arcp|contract|afn|reassoc|fast)"
+CODEGEN = ("-O", "-g", "-m", "--target=", "-fstack-protector", "-ffp-contract", "-fno-stack-protector")
+CODEGEN_IS = {"-fPIC", "-fpic", "-fPIE", "-fpie", "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer",
+              "-fomit-frame-pointer"}
+
+
+def reg_units(args):
+    """how many argument registers a declaration's parameters ask for; None if variadic"""
+    n = depth = 0; cur = ""; parts = []
+    for ch in args:
+        if ch in "([{<": depth += 1
+        elif ch in ")]}>": depth -= 1
+        if ch == "," and depth == 0: parts.append(cur); cur = ""
+        else: cur += ch
+    if cur.strip(): parts.append(cur)
+    for part in parts:
+        part = part.strip()
+        if part == "...": return None
+        m = re.match(r"\[(\d+) x ", part)
+        n += int(m.group(1)) if m else (2 if part.startswith("i128") else 1)
+    return n
+
+
+def linux_calls(cmd, obj, tmp, verbose=False):
+    """obj was compiled by cmd (a clang command with -c): if it calls NVIDIA functions whose arguments can reach
+    the stack, compile it again through LLVM IR with those calls in Linux's layout"""
+    r = subprocess.run(["nm", "-u", obj], capture_output=True, text=True)
+    if not re.search(r"^\s*_" + NVNAME + "$", r.stdout, re.M): return
+    ll = f"{tmp}/{os.path.basename(obj)}.{os.getpid()}.ll"
+    c2, skip = [], 0
+    for a in cmd:
+        if skip: skip -= 1
+        elif a in ("-MF", "-MT", "-MQ", "-o"): skip = 1
+        elif a not in ("-MD", "-MMD", "-c"): c2.append(a)
+    if subprocess.run(c2 + ["-S", "-emit-llvm", "-o", ll], stderr=subprocess.DEVNULL).returncode:
+        print(f"jacket-cc: warning: {obj}: no LLVM IR from this compiler; calls into NVIDIA's libraries with more "
+              "than 8 arguments may misread them", file=sys.stderr); return
+    text = open(ll).read()
+    names = set()
+    for m in re.finditer(r"^declare [^\n@]*@(" + NVNAME + r")\((.*)$", text, re.M):
+        line = m.group(2); depth = 1; k = 0
+        while k < len(line) and depth:
+            depth += line[k] == "("; depth -= line[k] == ")"; k += 1
+        u = reg_units(line[:k - 1])
+        if u is not None and u > 8: names.add(m.group(1))
+    if not names: return
+    alt = "(?:" + "|".join(sorted(map(re.escape, names), key=len, reverse=True)) + ")"
+    hit = re.compile("@" + alt + r"\(")
+    decl = re.compile(r"^(declare (?:" + LINKAGE + " )*)")
+    call = re.compile(r"\b((?:call|invoke) (?:" + FMF + r" )*)(?=(?:[^@\n(]|\([^)\n]*\))*@" + alt + r"\()")
+    out, n = [], 0
+    for line in text.split("\n"):
+        if hit.search(line):
+            line, k = decl.subn(r"\1win64cc ", line) if line.startswith("declare ") else call.subn(r"\1win64cc ", line)
+            n += k
+        out.append(line)
+    open(ll, "w").write("\n".join(out))
+    keep, skip = [], 0
+    for a in cmd[1:]:
+        if skip: keep.append(a); skip -= 1
+        elif a in ("-arch", "-target", "-mllvm"): keep.append(a); skip = 1
+        elif a in CODEGEN_IS or a.startswith(CODEGEN): keep.append(a)
+    c3 = [cmd[0]] + keep + ["-Wno-unused-command-line-argument", "-Wno-override-module", "-c", ll, "-o", obj]
+    if verbose: print(f"#$ # Linux argument layout: {len(names)} functions, {n} places: " + " ".join(sorted(names)), file=sys.stderr)
+    if subprocess.run(c3).returncode: sys.exit(1)
+
+
+def launch_compile(argv):
+    """jacket-cc COMPILER ARGS... -c SRC -o OBJ: as a compiler launcher (CMAKE_<LANG>_COMPILER_LAUNCHER) for plain
+    C/C++ code that calls NVIDIA's libraries: COMPILER runs as given, then linux_calls"""
+    rc = subprocess.run(argv).returncode
+    if rc: sys.exit(rc)
+    obj = next((argv[k + 1] for k, a in enumerate(argv[:-1]) if a == "-o"), None)
+    if obj and os.path.isfile(obj):
+        with tempfile.TemporaryDirectory(prefix="jacket-cc-") as tmp:
+            linux_calls(argv, obj, tmp, bool(os.environ.get("JACKET_CC_VERBOSE")))
+    sys.exit(0)
 
 
 # --- linking ----------------------------------------------------------------------------------------------------
@@ -391,7 +504,7 @@ def imports(files, want):
 def main():
     a1 = sys.argv[1] if len(sys.argv) > 1 else ""
     if a1 and not a1.startswith("-") and os.path.isfile(a1) and os.access(a1, os.X_OK) and not is_input(a1):
-        return wrap(sys.argv[1:])
+        return launch_compile(sys.argv[1:]) if "-c" in sys.argv[2:] else wrap(sys.argv[1:])
     o = parse(sys.argv[1:])
     if o["version"]:
         cp = cuda_path(); ver = cuda_version(cp); mm = ".".join(ver.split(".")[:2])
