@@ -10,6 +10,9 @@
  * - Program memory the Linux side touches (arguments: buffers, strings, structs) is shared into lxrun when it is
  *   first touched: lxrun asks the program for that range (FAULT) and maps it at the same Linux address. Program code
  *   pages are copied, never mapped into the VM (macOS panics on a code page in a VM's tables).
+ * - Memory the card reaches (pinned host memory: the driver's window) is the same pages in both: lxrun maps it at
+ *   its Linux address and hands the program a memory entry to map there too (SHARE); when it goes away, lxrun
+ *   puts fresh shared memory back the same way.
  * - Calls go through slots inside the region, woken with shared futexes.
  *
  * Start: the program spawns lxrun with its bootstrap port set to a port of the program's; lxrun says HELLO there
@@ -23,32 +26,39 @@
 #include <stdint.h>
 #include "lxcall.h"
 
-enum { SP_HELLO = 1, SP_BOOTSTRAP, SP_REGION, SP_REGION_OK, SP_SERVICE, SP_READY, SP_FAULT, SP_FAULT_REPLY, SP_CLAIM, SP_MAPS };
+enum { SP_HELLO = 1, SP_BOOTSTRAP, SP_REGION, SP_REGION_OK, SP_SERVICE, SP_READY, SP_FAULT, SP_FAULT_REPLY, SP_CLAIM, SP_MAPS, SP_SHARE };
 #define SP_REGION_SIZE (256ull << 30)   /* 256 GB of address space; only what is used costs memory. Placed below
                                            512 GB (SP_REGION_HINT): NVIDIA's library lays its unified addresses out
                                            there, and failed with the region at 16 TB (2026-12-17) */
 #define SP_REGION_HINT 0x2000000000ull
 
 struct sp_msg {
-    mach_msg_header_t h; mach_msg_body_t b; mach_msg_port_descriptor_t p;
+    mach_msg_header_t h; mach_msg_body_t b; mach_msg_port_descriptor_t p, p2;   /* p2: SHARE's memory entry */
     int32_t kind, prot;                 /* prot: VM_PROT_* of a FAULT_REPLY, -1 if there is nothing there */
     uint64_t addr, size, val;           /* REGION: addr, size; REGION_OK: val 1/0; READY: addr; FAULT: addr;
                                            CLAIM: addr, size (answered as a FAULT_REPLY); MAPS: addr, size of
                                            a buffer in the region the program fills with its sp_range entries,
-                                           answered with val = their number */
+                                           answered with val = their number; SHARE: addr, size, the entry in
+                                           p2, mapped there over whatever is, answered with val 1/0 */
 };
 struct sp_msg_r { struct sp_msg m; mach_msg_trailer_t t; };
 struct lxboot { struct lxready r; struct lxslot s0; };
 struct sp_range { uint64_t lo, hi; int64_t prot; };
 
-static inline kern_return_t sp_send(mach_port_t to, int kind, mach_port_t port, mach_msg_type_name_t disp,
-                                    uint64_t addr, uint64_t size, uint64_t val, int prot) {
+static inline kern_return_t sp_send2(mach_port_t to, int kind, mach_port_t port, mach_msg_type_name_t disp,
+                                     mach_port_t port2, mach_msg_type_name_t disp2,
+                                     uint64_t addr, uint64_t size, uint64_t val, int prot) {
     struct sp_msg m = { 0 };
     m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
     m.h.msgh_size = sizeof m; m.h.msgh_remote_port = to;
-    m.b.msgh_descriptor_count = 1; m.p.name = port; m.p.disposition = disp; m.p.type = MACH_MSG_PORT_DESCRIPTOR;
+    m.b.msgh_descriptor_count = 2; m.p.name = port; m.p.disposition = disp; m.p.type = MACH_MSG_PORT_DESCRIPTOR;
+    m.p2.name = port2; m.p2.disposition = disp2; m.p2.type = MACH_MSG_PORT_DESCRIPTOR;
     m.kind = kind; m.prot = prot; m.addr = addr; m.size = size; m.val = val;
     return mach_msg(&m.h, MACH_SEND_MSG, sizeof m, 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+}
+static inline kern_return_t sp_send(mach_port_t to, int kind, mach_port_t port, mach_msg_type_name_t disp,
+                                    uint64_t addr, uint64_t size, uint64_t val, int prot) {
+    return sp_send2(to, kind, port, disp, MACH_PORT_NULL, MACH_MSG_TYPE_COPY_SEND, addr, size, val, prot);
 }
 /* timeout_ms 0: wait for ever */
 static inline kern_return_t sp_recv(mach_port_t on, struct sp_msg *out, unsigned timeout_ms) {

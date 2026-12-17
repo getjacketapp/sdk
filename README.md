@@ -29,6 +29,14 @@ To make forwarding libraries for your own program:
 bash forward/link.sh out/libcuda.dylib '^cu' libcuda.so.1 your_program.o
 ```
 
+## Other programs
+
+- `clang/`: what clang needs on the Mac to compile against NVIDIA's own CUDA headers (see its README).
+- `ports/llama.cpp.sh`: llama.cpp's CUDA backend for the Mac. Build llama.cpp as usual with
+  `-DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_METAL=OFF`, then
+  `CUDA_PATH=/path/to/toolkit bash ports/llama.cpp.sh /path/to/llama.cpp /path/to/llama.cpp/build`.
+  The toolkit folder holds NVIDIA's headers and libdevice (from NVIDIA's packages, downloaded on your Mac).
+
 ## Licence
 
 MIT, see [LICENSE](LICENSE). NVIDIA's software is not part of the SDK and is not distributed with it; it is

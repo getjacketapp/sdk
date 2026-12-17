@@ -36,7 +36,20 @@ static mach_port_t svc, lx_port; static pid_t lx_pid;
 
 /* at exit: drop our right to lxrun's port (lxrun stops when none is left) and wait until it has stopped the card,
    so the card is free once this program has ended */
+static uint64_t call0(uint64_t fn, uint64_t a, uint64_t b);
+static void post(struct lxslot *s, struct lxcall *c);
+/* at exit: the Linux side exits too (its libraries' exit handlers run: NVIDIA's driver writes its compile cache
+   then), then the last right to lxrun's port goes (lxrun stops when none is left; also if the program crashed), and
+   this waits until lxrun has stopped the card, so the card is free once this program has ended */
 static void stop(void) {
+    if (lb && lx_pid) {
+        uint64_t ex = call0(lb->r.dlsym, 0, (uint64_t)"exit");
+        if (ex) {
+            struct lxcall c = { 0 }; c.fn = ex;
+            post(&lb->s0, &c);   /* no answer comes: the Linux side ends */
+            for (int i = 0; i < 1000; i++) { int st; if (waitpid(lx_pid, &st, WNOHANG) == lx_pid) return; usleep(20000); }   /* up to 20 s: stopping the card takes a few */
+        }
+    }
     mach_port_urefs_t refs = 0;
     if (!mach_port_get_refs(mach_task_self(), lx_port, MACH_PORT_RIGHT_SEND, &refs) && refs)
         mach_port_mod_refs(mach_task_self(), lx_port, MACH_PORT_RIGHT_SEND, -(mach_port_delta_t)refs);
@@ -44,6 +57,12 @@ static void stop(void) {
     kill(lx_pid, SIGKILL); waitpid(lx_pid, NULL, 0);
 }
 
+/* a call that is not waited for */
+static void post(struct lxslot *s, struct lxcall *c) {
+    s->c = *c;
+    __atomic_store_n(&s->req, s->req + 1, __ATOMIC_RELEASE);
+    os_sync_wake_by_address_any((void *)&s->req, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+}
 static void run(struct lxslot *s, struct lxcall *c) {
     s->c = *c;
     uint32_t q = s->req + 1;
@@ -83,6 +102,17 @@ static void *service(void *u) {
             mach_port_deallocate(self, m.p.name);
             continue;
         }
+        if (m.kind == SP_SHARE) {   /* lxrun's memory at the same address here (pinned memory the card reaches) */
+            mach_vm_address_t r = m.addr; kern_return_t k = KERN_INVALID_ARGUMENT;
+            if (m.p2.name) {
+                k = mach_vm_map(self, &r, m.size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, m.p2.name, 0, FALSE,
+                                VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+                mach_port_deallocate(self, m.p2.name);
+            }
+            sp_send(m.p.name, SP_FAULT_REPLY, MACH_PORT_NULL, MACH_MSG_TYPE_COPY_SEND, m.addr, m.size, !k, 0);
+            mach_port_deallocate(self, m.p.name);
+            continue;
+        }
         if (m.kind == SP_MAPS) {   /* this program's memory map, for the Linux side's /proc/self/maps */
             struct sp_range *o = (struct sp_range *)m.addr; uint64_t cap = m.size / sizeof *o, n = 0;
             mach_vm_address_t a = 0; mach_vm_size_t sz = 0;
@@ -113,6 +143,10 @@ static void *service(void *u) {
             if (!mach_make_memory_entry_64(self, &esz, lo, want | MAP_MEM_VM_SHARE, &e, MACH_PORT_NULL)) { prot = info.protection; hi = lo + esz; }
             else e = MACH_PORT_NULL;
         }
+        if (getenv("JACKET_TRACE"))
+            fprintf(stderr, "Jacket: shared %llx: region %llx+%llx prot %d -> %llx+%llx%s\n", (unsigned long long)m.addr,
+                    (unsigned long long)a, (unsigned long long)sz, info.protection, (unsigned long long)lo,
+                    (unsigned long long)(hi - lo), e ? "" : " (refused)");
         sp_send(m.p.name, SP_FAULT_REPLY, e, e ? MACH_MSG_TYPE_MOVE_SEND : MACH_MSG_TYPE_COPY_SEND, lo, hi - lo, 0, prot);
         mach_port_deallocate(self, m.p.name);
     }
