@@ -4,9 +4,11 @@
 #   make LLVM=/path/bin  another LLVM (the .cu example needs clang with CUDA support; Apple's clang has none)
 LLVM ?= /opt/homebrew/opt/llvm/bin
 OUT  ?= out
-# .cu: device code to PTX (sm_120: Blackwell; the driver compiles PTX for newer cards too), then the host code with
-# that PTX embedded. -target-sdk-version picks clang's CUDA 9.2+ launch hooks without a CUDA installation.
-CUFLAGS = -x cuda -nocudainc -nocudalib -Xclang -target-sdk-version=12.8 -O2 -Iinclude -Iexamples
+# .cu: tools/cu.sh, GPU code for each card generation (CUDA_ARCHS) packed in one; machine code too when JACKET_LXRUN
+# and JACKET_ROOT name Jacket's lxrun and its Linux root, else PTX only. The example has its own declarations, so
+# no toolkit is needed (CUDA_PATH just has to name a folder).
+CUDA_PATH ?= $(CURDIR)/$(OUT)/no-toolkit
+export CUDA_PATH LLVM
 
 .PHONY: all clean
 all: $(OUT)/driver_add $(OUT)/call_cost $(OUT)/runtime_add
@@ -22,10 +24,9 @@ $(OUT)/libcuda.dylib: $(OUT)/driver_add.o $(OUT)/call_cost.o forward/* Makefile
 $(OUT)/driver_add $(OUT)/call_cost: $(OUT)/%: $(OUT)/%.o $(OUT)/libcuda.dylib
 	clang $< -o $@ -L$(OUT) -lcuda -Wl,-rpath,@executable_path
 
-$(OUT)/runtime_add.o: examples/runtime_add.cu examples/cuda_test.h include/cudart.h
+$(OUT)/runtime_add.o: examples/runtime_add.cu examples/cuda_test.h include/cudart.h tools/cu.sh
 	@mkdir -p $(OUT)
-	"$(LLVM)/clang++" $(CUFLAGS) --cuda-device-only --cuda-gpu-arch=sm_120 -S $< -o $(OUT)/runtime_add.ptx
-	"$(LLVM)/clang++" $(CUFLAGS) --cuda-host-only -Xclang -fcuda-include-gpubinary -Xclang $(OUT)/runtime_add.ptx -c $< -o $@
+	bash tools/cu.sh -nocudainc -nocudalib -O2 -Iinclude -Iexamples -c $< -o $@
 
 # the Runtime API and the compiler's hooks (__cudaRegisterFatBinary, ...) both come from NVIDIA's libcudart
 $(OUT)/libcudart.dylib: $(OUT)/runtime_add.o forward/* Makefile

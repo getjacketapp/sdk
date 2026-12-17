@@ -20,6 +20,8 @@
 #include <servers/bootstrap.h>
 #include <os/os_sync_wait_on_address.h>
 #include "split.h"
+#include "images.h"
+#include <zlib.h>
 
 #ifndef LX_DEFAULT_LIBS
 #define LX_DEFAULT_LIBS "libcuda.so.1"
@@ -208,6 +210,48 @@ static void boot(void) {
     lx_port = lxp_port; lx_pid = pid; atexit(stop);
 }
 
+/* a Linux function by name, called with up to three arguments (the forwarder's own few calls) */
+static uint64_t lx_call3(const char *name, uint64_t a, uint64_t b, uint64_t c3) {
+    static uint64_t drv;   /* NVIDIA's driver library: the runtime loads it only later */
+    if (!drv) drv = call0(lb->r.dlopen, (uint64_t)"libcuda.so.1", 2 /* RTLD_NOW */);
+    uint64_t fn = drv ? call0(lb->r.dlsym, drv, (uint64_t)name) : 0;
+    if (!fn) return ~0ull;
+    if (!mine) mine = (struct lxslot *)call0(lb->r.new_worker, 0, 0);
+    struct lxcall c = { 0 }; c.fn = fn; c.x[0] = a; c.x[1] = b; c.x[2] = c3;
+    run(mine, &c); return (uint32_t)c.x[0];   /* the driver API's results are 32-bit */
+}
+/* the cards' compute capability (major * 10 + minor), the same on all of them; 0 if they differ or can't be read.
+   Through NVIDIA's driver API (attribute numbers 75 and 76: NVIDIA's public driver API docs). */
+static int card_arch(void) {
+    static int arch = -1; if (arch >= 0) return arch;
+    int n = 0, a = 0;
+    if (lx_call3("cuInit", 0, 0, 0) || lx_call3("cuDeviceGetCount", (uint64_t)&n, 0, 0) || n < 1) return arch = 0;
+    for (int d = 0; d < n; d++) {
+        int dev = 0, ma = 0, mi = 0;
+        if (lx_call3("cuDeviceGet", (uint64_t)&dev, d, 0) || lx_call3("cuDeviceGetAttribute", (uint64_t)&ma, 75, dev) ||
+            lx_call3("cuDeviceGetAttribute", (uint64_t)&mi, 76, dev)) return arch = 0;
+        if (a && a != ma * 10 + mi) return arch = 0;
+        a = ma * 10 + mi;
+    }
+    return arch = a;
+}
+/* __cudaRegisterFatBinary(wrapper): clang's wrapper is { int magic, version; const void *image; void *unused }.
+   If its image is several (images.h), NVIDIA's runtime gets a wrapper with the one for these cards. */
+static void pick_image(struct lxcall *c) {
+    struct wrap { int magic, version; const void *image; void *unused; } *w = (struct wrap *)c->x[0];
+    if (!w || !w->image || memcmp(w->image, JK_IMAGES_MAGIC, 8)) return;
+    const struct jk_images *im = w->image; int arch = card_arch(), best = jk_pick(im, arch);
+    if (best < 0) { fprintf(stderr, "Jacket: no GPU code here for compute capability %d.%d\n", arch / 10, arch % 10); return; }
+    const struct jk_image *e = &im->e[best]; const void *img = (const char *)im + e->off;
+    if (e->usize != e->size) {   /* inflated once; kept, as the registration is */
+        void *u = malloc(e->usize); uLongf ul = e->usize;
+        if (!u || uncompress(u, &ul, img, e->size) != Z_OK || ul != e->usize) { fprintf(stderr, "Jacket: GPU code damaged\n"); free(u); return; }
+        img = u;
+    }
+    struct wrap *n = malloc(sizeof *n); *n = *w; n->image = img;   /* kept: registered for good */
+    if (getenv("JACKET_TRACE")) fprintf(stderr, "Jacket: GPU code for %d.%d: %s %u\n", arch / 10, arch % 10, im->e[best].kind == JK_PTX ? "PTX" : "machine code", im->e[best].arch);
+    c->x[0] = (uint64_t)n;
+}
 __attribute__((visibility("hidden"))) void lx_fwd_call(struct lxcall *c, int idx) {
     pthread_once(&once, boot);
     if (!lb) { c->x[0] = 999; return; }   /* the error code both CUDA APIs use for "unknown" */
@@ -218,6 +262,8 @@ __attribute__((visibility("hidden"))) void lx_fwd_call(struct lxcall *c, int idx
         __atomic_store_n(&fns[idx], fn, __ATOMIC_RELEASE);
     }
     if (!mine) mine = (struct lxslot *)call0(lb->r.new_worker, 0, 0);
+    static int reg = -2; if (reg == -2) { reg = -1; for (int i = 0; i < lx_nnames; i++) if (!strcmp(lx_names[i], "__cudaRegisterFatBinary")) reg = i; }
+    if (idx == reg) pick_image(c);
     c->fn = fn;
     static int trace = -1; if (trace < 0) trace = getenv("JACKET_TRACE") != NULL;
     if (trace) fprintf(stderr, "Jacket: %s(%llx, %llx, %llx)\n", lx_names[idx], (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2]);

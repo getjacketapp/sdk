@@ -14,6 +14,6 @@ cc -O2 -c "$gen.S" -o "$gen.o"; cc -O2 -c "$gen-names.c" -o "$gen-names.o"
 cc -c "$H/fwd.S" -o "$gen-common.o"
 cc -g -O2 -Wall -fvisibility=hidden -I"$H" -DLX_DEFAULT_LIBS="\"$libs\"" -c "$H/fwd.c" -o "$gen-fwd.o"
 cc -dynamiclib -o "$lib.new" "$gen.o" "$gen-names.o" "$gen-fwd.o" "$gen-common.o" \
-  -Wl,-exported_symbols_list,"$gen.exports" -install_name "@rpath/$(basename "$lib")"
+  -lz -Wl,-exported_symbols_list,"$gen.exports" -install_name "@rpath/$(basename "$lib")"
 codesign -s - -f "$lib.new" 2>/dev/null; mv "$lib.new" "$lib"
 echo "built $lib (loads $libs)"
